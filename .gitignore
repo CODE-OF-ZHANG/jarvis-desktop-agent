@@ -1,0 +1,47 @@
+# Local manual backups and release archives (Git replaces manual backup snapshots)
+backups/
+*.zip
+
+# Build outputs
+bin/
+obj/
+*.exe
+*.pdb
+*.dll
+
+# Python runtime packages, offline ASR models, and bytecode caches
+listener/lib/
+listener/models/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Local user data, secrets, and temporary files
+.env
+.env.*
+secrets.dat
+secret.bin
+preferences.bin
+combinations.bin
+settings.json
+app_aliases.json
+verified_apps.json
+reminders.json
+focus.json
+briefing-day.txt
+weather_cache.json
+voice_cache/
+freefall-*/
+*.key
+*.bak
+*.tmp
+*.log
+
+# IDE and OS artifacts
+.vs/
+.vscode/settings.json
+*.user
+*.suo
+Thumbs.db
+Desktop.ini

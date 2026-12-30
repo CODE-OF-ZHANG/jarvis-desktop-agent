@@ -1,0 +1,5 @@
+# Isolated runtime dependencies for listener/listen.py
+# Install via: listener/setup_listener.ps1
+sherpa-onnx
+sounddevice
+numpy
