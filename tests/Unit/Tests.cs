@@ -63,6 +63,7 @@ namespace DesktopAssistant
             Run("T34 8.8 Freefall 窗口隔离音乐搜播、VIP/越界拦截、暂停续跑与 SMTC 核验", Phase3Tests.T34_WindowIsolatedMusicSearchAndSmtcVerify);
             Run("T35 模块化技能注册表隔离、红线优先与可移植 Python 探测", ArchitectureTests.T35_ModularSkillRegistryAndPortablePaths);
             Run("T36 8.9/A02-A03 首句流式播报、语音打断、取消任务与防回声隔离", VoiceStreamingInterruptTests.T36_StreamingFirstSentenceAndVoiceInterrupt);
+            Run("T37 8.11/8.14/8.15 知识库存储层工作空间隔离、资料授权与删除遗忘", KnowledgeStoreTests.T37_KnowledgeBaseWorkspaceIsolationGrantsAndForget);
 
             Console.WriteLine(String.Format("\nSummary: {0} passed, {1} failed", passed, failed));
             return failed == 0 ? 0 : 1;
