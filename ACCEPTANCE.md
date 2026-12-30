@@ -11,7 +11,7 @@ $assistant = Join-Path $PWD 'bin\DesktopAssistant.exe'
 & $assistant --tray
 ```
 
-- 单击托盘图标、按 `Ctrl+Alt+Space` 或再次启动打开文本指令窗口。`Enter` 发送，`Shift+Enter` 换行。可在窗口切换关麦模式，点击“退出助手”结束常驻。默认语音快捷键为 `Ctrl+Alt+J`，看屏为 `Ctrl+Alt+K`，已有配置优先。
+- 单击托盘图标、按 `Ctrl+Alt+Space` 或再次启动打开文本指令窗口。`Enter` 发送，`Shift+Enter` 换行。可在窗口切换关麦模式，点击“退出助手”结束常驻。默认语音快捷键为 `Ctrl+Alt+J`（播报中按下可立即停播），全局停止快捷键为 `Ctrl+Alt+X`，看屏为 `Ctrl+Alt+K`，已有配置优先。
 - 保留 `bin\DesktopAssistant.exe`、`listener\listen.py`、`listener\lib\`、`listener\models\`、`freefall\guard.py` 的相对位置。语音使用已安装的 Python，Freefall 适配器需要本机 0.3.2。纯文字和本地专注可关麦使用。无需启动旧桌面组件。
 - 本机配置默认在 `%LOCALAPPDATA%\DesktopAssistant`。可用 `--data-dir` 指定独立本地目录。同一用户、会话和目录的常驻实例持有专注计时。命令行必须指定相同目录才能控制它。
 - 语音识别在本机。普通问答、TTS、天气刷新可能联网或计费。看屏和材料提交另行征求本次同意。私人正文默认不走云端播报。使用 `--offline --tray` 禁用这些云端请求，识别模式仍遵从原设置。离线模式保留本地操作能力。仅对支持的命令使用 `--dry-run` 演练。
@@ -35,6 +35,8 @@ $assistant = Join-Path $PWD 'bin\DesktopAssistant.exe'
 ## 构建与复验
 
 在项目根目录、当前用户的交互式 Windows 会话执行。先退出使用同一构建文件的助手。独立构建不需要旧桌面项目或管理员常驻服务。
+
+**2026-12-30 第 1 步核心与第 3 步知识库底座合入复验**　依次 `--no-ff` 合入 `worker-b-search`（§8.3/§8.9/A04 搜索来源状态、分歧判定修正与 2–3 句口播）、`worker-d-kb`（§8.11/§8.14/§8.15 `KnowledgeStore` / `KnowledgeIndex` 知识库存储检索底座与 `T37`）、`worker-a-music-input`（§8.10 L1 `music_agent.py` 搜前清空与下一帧核对），与 `main` 上的 §8.9/A02–A03 首句流式、语音打断、取消任务及防回声隔离改动无冲突集成。宿主执行 `.\build.ps1 -Test` 编译 `bin\DesktopAssistant.exe`（51 源文件）并跑通 **C# 37/37 组单测**（`T01–T37`，含 `T07 [LIVE]`、`T26` 命名管道、`T33` A04 模拟、`T36` 假语音与延迟流式模型、`T37` 知识库隔离与遗忘）；Python 监听器 `listen.py --unit-test` **43/43 项**与 `--self-test` 通过，跨进程 `wake --mode hotkey` 标准及 `barge_in` 序列均 `EXIT_CODE=0 / STDERR=0`；Freefall 自带 Python（`C:\Program Files\Freefall\brain\python\python.exe`）运行 `freefall/music_agent.py --self-test`（`search-flow self-test ok` / `music-agent self-test ok`）与 `freefall/guard.py --self-test`（`self-test ok`）全部通过。以下新能力目前均为隔离/模拟回归通过，真机麦克风打断与回声阈值、真实在线流式模型/TTS、真实网络搜索与真实 QQ 音乐窗口按键待宿主实机复验。
 
 **2026-12-30 模块维护复验**　宿主 C# 35/35 组通过，含 T07 真实管道和 T26。T33 用假网络复验两轮搜索进度互不串入，T35 用假技能验证敏感输入零调用、显式摘要、异常停止分发及带引号的 Python 路径。监听器 27 项和自检、Freefall 两项自检通过。Everything 仅核验文件路径与固定哈希，未启动或查询索引。此次未实测麦克风或窗口交互。
 
@@ -82,6 +84,16 @@ powershell.exe -NoProfile -File .\tests\everything.ps1
 | V14 | 合成材料通过 | 虚构选区、CS1002、行内和多行代码、空选区、超长、疑似凭证、拒绝提交及无工具请求均有覆盖。实际 CLI 离线预览成功。未读取用户编辑器内容或请求云端分析。 |
 | V15 | 模拟通过 | 假剪贴板及假模型覆盖按次读取、翻译、摘要、润色入口、占用、拒绝、敏感材料和显式复制。未访问私人剪贴板，未评估云端翻译质量。 |
 | V16 | 实机与模拟 | 常驻实例暂停退出、重开继续，到期卡可见且记录已通知，再次重开未重复。断电、时间回拨、损坏、重复回调使用假时钟及隔离文件。未改变系统时间或重启电脑。 |
+
+### §8.9 / §8.10 L1 / §8.11–§8.15 新增能力模拟与未验记录
+
+| 编号 / 范围 | 当前结论 | 证据与未覆盖项 |
+| --- | --- | --- |
+| §8.9 / A02 首句流式 | 模拟通过，真机待验 | `T36` 用假语音与延迟尾段 SSE 模型验证首句在尾段到达前开播（`<1000ms` 且记录实际 `FirstAudioStartMs`）、`<think>`/`[emotion:...]`/敏感凭据过滤、非流式自动回退及搜索过渡语即时中止不叠加。真实云端流式模型与真机 TTS 实首音延迟待实测。 |
+| §8.9 / A03 打断与取消 | 模拟与跨进程 IPC 通过，真麦待验 | `T36` 与 `listen.py` 43 项单测验证「不用说了」仅停播 vs 「取消任务」停止后续步骤并汇报已发生效果，覆盖语音 `barge_in`、浮卡按钮、热键、锁屏、任务切换及旧 generation/回声过滤，关麦不开麦；静音耗时 `<500ms`；跨进程 `wake --mode hotkey` `barge_in` 序列 `EXIT_CODE=0 / STDERR=0`。真机扬声器-麦克风耦合环境与 `barge_in_min_rms` 阈值待实测。 |
+| §8.3 / §8.9 / A04 搜索可信度 | 模拟通过，实网待验 | `T33` 用假搜索与假模型覆盖已读正文/仅摘要/无法访问状态标注、要点与来源编号映射、双否定不误判分歧、2–3 句自然口播（不固定念「卡片」）、仅摘要不宣称已核验、模型失败回退、敏感词零搜索及网页指令零执行。真实公网搜索与 A05 多轮追问待后续收口与实测。 |
+| §8.10 L1 QQ 音乐搜前清空 | 模拟自检通过，真机待验 | Freefall 自带 Python 运行 `music_agent.py --self-test`（`search-flow self-test ok` / `music-agent self-test ok`）与 `guard.py --self-test` 通过，覆盖核验窗口/搜索框/焦点、`Ctrl+A` + `Backspace` + 输入 + 下一帧核对、焦点不明 0 按键、VIP/登录弹窗硬停止与无响应 3 次重试上限。真实 QQ 音乐窗口焦点判定与真实 SendInput 按键待实机验证。 |
+| §8.11 / §8.14 / §8.15 知识库存储底座 | 隔离单测通过，路由待接 | `T37` 在隔离临时目录验证工作空间隔离、资料来源只读授权、本机段落索引检索、撤销授权与遗忘笔记仅清派生索引不删源文件、DPAPI 加密原子保存与损坏文件保留。尚未接入 `IntentRouter` 对话问答与工作空间切换入口（第 3 步后续）。 |
 
 ### 剩余验证条件
 

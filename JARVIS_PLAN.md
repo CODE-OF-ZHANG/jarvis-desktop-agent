@@ -16,9 +16,14 @@
 - **第 3 阶段（垂直技能扩展）**：**8.2** 本机电脑运行状态查询与卡顿诊断（已宿主实测本机读数）、**8.3** 显式公开网页搜索与防注入资料整理（含文字框可点链接）、**8.8** Freefall 0.3.2 窗口隔离音乐搜播（`music_agent.py` + 独立 SMTC 核验 + 可独立配置视觉模型）已全部落地；**8.3 / 8.8** 真机网络与 QQ 音乐实测待用户验收调优。
 - **2026-12-30 体验热修**　缩小 `RouteResult.PrivateReply` 的静默范围，增加 `RouteResult.SpokenText` 区分展示与口播。搜索已提供阶段文字和过渡语，唤醒台词按时段轮换并避免连续复读。完整时间线、真正的流式首句、可靠的搜索追问仍待开发。
 - **2026-12-30 工程模块化与 GitHub 规范化（第 0 步）**　将 `src/` 整理为 `App / Core / Brain / Voice / UI / Memory / Skills/*` 模块目录，`tests/` 分为 `Unit / Probes`，并将原 `DesktopAssistant/` 拍平至仓库根目录、清理旧手工备份目录；无损拆分 4 个超大文件（`IntentRouter` 3140 行→6 文件、`AppLauncher` 2892 行→4 文件、`AssistantDaemon` 1979 行→3 文件且 UI 独立归入 `src/UI/`、`Program` 1511 行→3 文件）；新增 `Core/ISkillHandler.cs`（`SkillRegistry` 低耦合扩展注册表）；升级 `build.ps1` 递归编译；清理本机硬编码 Python 路径为 `AssistantPaths.DetectDefaultPythonPath()`；补齐根目录 `.gitignore`、`.editorconfig` 与 `listener/requirements.txt`。
-- **最新回归基线**：宿主全量 C# 测试 **35/35 组通过**（`T01–T35`，含 `T07 [LIVE]`、`T26` 命名管道与 `T35` 架构隔离单测）、Python 监听器 **27/27 项 + `--self-test`** 通过、Freefall `guard.py --self-test` 与 `music_agent.py --self-test` 通过、跨进程 `wake --mode hotkey` IPC 回归 `EXIT_CODE=0 / STDERR=0`。
+- **2026-12-30 第 1 步核心与第 3 步知识库底座合入**：
+  - **§8.9 / §8.16 A02–A03（首句流式、语音打断、取消任务与防回声）**：`BrainService` 接入 OpenAI SSE 流式与 `StreamingSentenceSplitter`（跨分片剥离 `<think>`、`[emotion:...]`、Markdown 与敏感凭证，不支持流式自动回退并单记标记）；`VoiceService` 新增 `VoiceStreamSession` 并行预合成、`FirstAudioStartMs` 实首音计时与可打断播报（WAV/MCI/SAPI）；`listen.py` 与 `ListenerHost` 新增播放态专用 `barge_in` 模式（严格区分「不用说了」仅停播 vs 「取消任务」停止后续并汇报已发生效果，屏蔽普通指令/回声/旧 generation，关麦与快捷键模式绝不开麦）；`VoiceTurnCoordinator`、`AssistantDaemon*`、`LocalDesktopBridge` 与 `AssistantPopupCard` 落地无锁打断/取消、搜索过渡语即时中止（移除原 4.5s 阻塞）、浮卡「停止播报 / 取消任务」回调、全局停止热键 `Ctrl+Alt+X` 及锁屏静默。假语音与延迟流式模型单测 `T36` 通过。
+  - **§8.3 / §8.9 / §8.16 A04（搜索可信度、分歧判定与 2–3 句口播）**：`WebSearchService` 区分每条来源「已读正文 / 仅有摘要 / 无法访问」、新增要点与来源编号映射、仅摘要不宣称已核验、修正 `DetectSimpleDisagreement` 双否定与多维数值误判、实现 2–3 句自然口播总结（去除固定「卡片」套话）及仅摘要/模型失败/不可达回退。`T33` 已同步更新并通过 A04 模拟用例。
+  - **§8.10 L1（QQ 音乐搜索框清空核验）**：`freefall/music_agent.py` 新增 `SearchBoxProbe`、`perform_search()`、`read_search_box()` 与 `probe_search_box_with_model()`，核验目标窗口、搜索框与焦点后按 `Ctrl+A` → `Backspace` → 输入 → 下一帧核对流程替换旧词；焦点不明确 0 按键、VIP/登录弹窗硬停止、无响应最多重试 3 次；合成窗口与假执行器/假视觉模型自检（`search-flow self-test ok`）通过。
+  - **§8.11 / §8.14 / §8.15（知识库与工作空间存储检索底座）**：新增 `src/Memory/KnowledgeStore.cs`、`src/Memory/KnowledgeIndex.cs` 及 `tests/Unit/KnowledgeStoreTests.cs`（`T37`），完成工作空间隔离、资料来源只读授权、段落索引与本机中英文检索打分、删除/撤销与遗忘（仅清派生索引不删源文件）、DPAPI 加密原子写入与损坏文件保留；路由与问答入口待第 3 步续接。
+- **最新回归基线**：宿主全量 C# 测试 **37/37 组通过**（`T01–T37`，含 `T07 [LIVE]`、`T26` 命名管道、`T33` A04 模拟、`T35` 架构隔离、`T36` 流式与打断、`T37` 知识库存储隔离）、Python 监听器 **43/43 项 + `--self-test`** 通过、Freefall（自带 Python）`guard.py --self-test` 与 `music_agent.py --self-test`（含 `search-flow self-test ok`）通过、跨进程 `wake --mode hotkey`（含标准与 `barge_in` 序列）IPC 回归 `EXIT_CODE=0 / STDERR=0`。
 
-下一步优先解决语音打断、首句延迟、搜索追问、结果可信度和 QQ 音乐输入残留。保留 §8.10 的应用经验、技能扩展和免手审批设计，按 §8 的顺序分批落地。
+下一步优先收口第 1 步剩余体验项（搜索完整时间线与结果按钮打开、120 秒「展开第二点 / 打开第一个网页」连续追问 A05、F5 称呼）及实机联调（真机麦克风打断/回声阈值、真实在线流式模型/TTS、真实公网搜索、真实 QQ 音乐窗口实测），再将已落地的知识库存储底座接入第 3 步路由与问答。保留 §8.10 的应用经验、技能扩展和免手审批设计，按 §8 的顺序分批落地。
 
 | 阶段 | 已完成 | 验收范围与缺口 |
 | --- | --- | --- |
@@ -56,12 +61,12 @@
 先核对调用方、数据流和现有测试，优先在已有职责范围内修复。以下四条适用于功能开发和维护。
 
 1. **按职责域分目录落位，禁止再向 `src/` 根目录平铺文件**：
-   - `src/App/`：程序入口、生命周期、路径与配置（`Program*.cs`、`AssistantDaemon.cs`、`AssistantDaemon.Pipelines.cs`、`SettingsStore.cs`、`AssistantPaths.cs`、`app.manifest`）；
+   - `src/App/`：程序入口、生命周期、路径与配置（`Program*.cs`、`AssistantDaemon.cs`、`AssistantDaemon.Pipelines.cs`、`VoiceTurnCoordinator.cs`、`SettingsStore.cs`、`AssistantPaths.cs`、`app.manifest`）；
    - `src/Core/`：跨模块共享接口、技能注册表与管道契约（`ISkillHandler.cs`、`LocalDesktopBridge.cs`、`PipeClients.cs`）；
    - `src/Brain/`：大模型交互、路由器、智能体状态与基础解析（`BrainService.cs`、`JarvisAgent.cs`、`IntentRouter*.cs`、`OfflineCalendar.cs`、`ChineseNumeralParser.cs`）；
    - `src/Voice/`：语音合成与离线监听宿主（`VoiceService.cs`、`ListenerHost.cs`）；
    - `src/UI/`：按需浮卡、托盘菜单与对话框 UI（`AssistantPopupCard.cs`、`AssistantDaemon.TrayAndDialogs.cs`），UI 与业务逻辑解耦；
-   - `src/Memory/`：个人偏好、经验本、知识库与工作空间（`LocalFeatures.cs`、`LocalCombinations.cs` 及后续 §8.10 L2 / §8.11 模块）；
+   - `src/Memory/`：个人偏好、经验本、知识库与工作空间（`LocalFeatures.cs`、`LocalCombinations.cs`、`KnowledgeStore.cs`、`KnowledgeIndex.cs` 及后续 §8.10 L2 / §8.11 模块）；
    - `src/Skills/<域>/`：按能力域隔离（`Apps/`、`Media/`、`Search/`、`System/`、`Lume/`、`Vision/`、`Automation/`），每个新技能独立成子目录或独立文件；
    - `tests/Unit/` 随 `-Test` 编译，`tests/Probes/` 只在指定验收时编译。现有功能的回归用例放进对应测试组，新模块再按职责增加用例。
 2. **分清调用边界。** App 负责装配和协调，Core 放共享契约，UI 与 Voice 负责输入输出。不同入口复用同一业务实现，进度回调随本次请求传递。新增独立技能优先通过 `ISkillHandler` 注册到 `IntentRouter.Skills`，共享服务无需包装成技能。
@@ -365,9 +370,9 @@ V0 是交付前必须通过的检查。V7、V8 只做模拟。仅在模拟通过
 | 步骤 | 范围 | 本步完成的判断依据 |
 | --- | --- | --- |
 | 0　工程模块化（已完成） | 目录分层、4 个大文件整理、`ISkillHandler` 注册表、递归构建、路径探测、根 `.gitignore` 与 `.editorconfig` | T01–T35、监听器和 Freefall 自检通过。T33 覆盖搜索进度隔离，T35 覆盖技能隐私、异常与 Python 路径。发布前仍须检查提交清单 |
-| 1　日常语音与搜索 | §8.5、§8.9、§8.10 L1 的 QQ 音乐输入修复 | 用户能打断播报，听到简明结论，追问和打开对应来源。搜索进度和操作结果可核实，输入框旧文字不再残留 |
+| 1　日常语音与搜索（核心已合入，A05 追问/时间线与真机待收口） | §8.5、§8.9、§8.10 L1 的 QQ 音乐输入修复 | 已完成首句流式与播放打断/取消（T36）、搜索来源可信度/分歧/2–3 句口播（T33）及 QQ 音乐搜前清空核验（`music_agent.py --self-test`）；待补 A05 追问/结果按钮/时间线与实机验收 |
 | 2　轻量界面优化（可跳过） | §8.12 的快捷对话与浮卡 | 仅在能复用现有窗口、控件和事件时改进排版与可读性。若需重写或依赖未定设计，记录原因，直接进入第 3 步 |
-| 3　个人记忆与知识库 | §8.11、§8.14 工作空间、§8.15 存储 | 能记住、解释、纠正和忘记偏好，在指定资料中回答并定位原文。换项目不串资料，换模型不丢记忆 |
+| 3　个人记忆与知识库（存储与索引底座已合入） | §8.11、§8.14 工作空间、§8.15 存储 | `KnowledgeStore` / `KnowledgeIndex`（T37）已落地工作空间隔离、资料授权与删除遗忘；待接入路由、知识问答、笔记整理与学习模式 |
 | 4　自主规划与经验学习 | §8.14 的单次目标、§8.10 L1/L2 | 能把目标拆成步骤，逐步核验、受限重试，复用有效经验，失败时准确说明进度 |
 | 5a　技能扩展与免手语音审批 | §8.10 L3（声明式技能、MCP/工具动态注册表、免手语音审批与撤销回滚、能力缺口单） | 缺能力时可提出合规工具方案，播报结束后按风险档经免手语音批准完成接入自检，支持随时语音禁用/卸载，越权零执行 |
 | 5b　模型预算与长期周期任务 | §8.13 模型资源预算与回退、§8.14 Lv.3–Lv.4 主动建议与授权长期任务 | 可按任务/周期限额控费、授权范围内定期跟踪变化、随时暂停撤销，无授权/超预算零调用 |
@@ -686,14 +691,14 @@ V0 是交付前必须通过的检查。V7、V8 只做模拟。仅在模拟通过
 ### 一、先读再动手
 1. 先读 `JARVIS_PLAN.md` 的产品方向、当前进度、最高优先级硬性约束、工程架构与模块化开发守则以及 §8 路线表，再读 §4.2、§4.3、§5.3、§7 及本步对应的需求。§8.16 是验收目标，不能当作测试通过记录。
 2. 核对 `ACCEPTANCE.md` 和当前模块化目录代码（已按 `App / Core / Brain / Voice / UI / Memory / Skills/*` 整理），按本步需要查看对应文件，复用现有实现，不从头重写：
-   - `src/App/`：`Program*.cs`、`AssistantDaemon.cs`、`AssistantDaemon.Pipelines.cs`、`SettingsStore.cs`、`AssistantPaths.cs`
+   - `src/App/`：`Program*.cs`、`AssistantDaemon.cs`、`AssistantDaemon.Pipelines.cs`、`VoiceTurnCoordinator.cs`、`SettingsStore.cs`、`AssistantPaths.cs`
    - `src/Core/`：`ISkillHandler.cs`（`SkillRegistry`）、`LocalDesktopBridge.cs`、`PipeClients.cs`
    - `src/Brain/`：`BrainService.cs`、`JarvisAgent.cs`、`IntentRouter*.cs`
    - `src/Voice/`：`VoiceService.cs`、`ListenerHost.cs`；`src/UI/`：`AssistantPopupCard.cs`、`AssistantDaemon.TrayAndDialogs.cs`
-   - `src/Memory/`：`LocalFeatures.cs`、`LocalCombinations.cs`
+   - `src/Memory/`：`LocalFeatures.cs`、`LocalCombinations.cs`、`KnowledgeStore.cs`、`KnowledgeIndex.cs`
    - `src/Skills/`：`Apps/`、`Media/`、`Search/`、`System/`、`Lume/`、`Vision/`、`Automation/`
    - `freefall/music_agent.py`、`listener/listen.py`、`tests/Unit/`
-3. 保留此前记录的回归基线，包括宿主全量 **35/35 组 C# 测试**（`T01–T35`，含 `T07 [LIVE]`、`T26` 命名管道与 `T35` 架构隔离单测）、Python 监听器 **27/27 项 + `--self-test`**、Freefall `guard.py --self-test` & `music_agent.py --self-test`、跨进程 `wake --mode hotkey` IPC 回归，以及语音 IPC 三条红线（无 BOM stdin、`reset_vad`、托盘绑定真实监听就绪态）。
+3. 保留此前记录的回归基线，包括宿主全量 **37/37 组 C# 测试**（`T01–T37`，含 `T07 [LIVE]`、`T26` 命名管道、`T33` A04 模拟、`T35` 架构隔离、`T36` 流式与打断、`T37` 知识库存储隔离）、Python 监听器 **43/43 项 + `--self-test`**、Freefall `guard.py --self-test` & `music_agent.py --self-test`（含 `search-flow self-test ok`）、跨进程 `wake --mode hotkey` IPC 回归，以及语音 IPC 三条红线（无 BOM stdin、`reset_vad`、托盘绑定真实监听就绪态）。
 
 ### 二、目标和顺序
 
