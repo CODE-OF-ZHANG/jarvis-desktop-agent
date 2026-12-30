@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace DesktopAssistant
@@ -35,9 +36,14 @@ namespace DesktopAssistant
         public AppCloseRequest CloseRequest { get; set; }
         public MusicSearchRequest MusicRequest { get; set; }
         public long ElapsedMs { get; set; }
+        public long FirstSentenceLatencyMs { get; set; }
+        public bool UsedStreaming { get; set; }
+        public bool StreamingFallback { get; set; }
+        public bool WasCancelled { get; set; }
         public string ReplyEmotion { get; set; }
         public bool WantsFollowUpListen { get; set; }
         public List<string> ToolsUsed { get; set; }
+        public List<string> CompletedEffects { get; set; }
         public List<AssistantCardAction> Actions { get; set; }
 
         public string EffectiveSpokenText
@@ -70,8 +76,10 @@ namespace DesktopAssistant
             CardTitle = "贾维斯";
             CardSubtext = "";
             ScreenQuestion = "";
+            FirstSentenceLatencyMs = -1;
             ReplyEmotion = "";
             ToolsUsed = new List<string>();
+            CompletedEffects = new List<string>();
             Actions = new List<AssistantCardAction>();
         }
     }
@@ -225,13 +233,29 @@ namespace DesktopAssistant
 
         public RouteResult Route(string rawText, bool allowLlm, bool offlineMode)
         {
-            return Route(rawText, allowLlm, offlineMode, null);
+            return Route(rawText, allowLlm, offlineMode, null, null, null, CancellationToken.None);
         }
 
         internal RouteResult Route(string rawText, bool allowLlm, bool offlineMode, Action<string, string> progress)
         {
+            return Route(rawText, allowLlm, offlineMode, progress, null, null, CancellationToken.None);
+        }
+
+        internal RouteResult Route(
+            string rawText,
+            bool allowLlm,
+            bool offlineMode,
+            Action<string, string> progress,
+            Action<string, string> onSpokenSentence,
+            Action<string> onEffectCompleted,
+            CancellationToken cancellationToken)
+        {
             Stopwatch sw = Stopwatch.StartNew();
             string originalText = (rawText ?? "").Trim();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Finish(BuildCancelledResult(null), sw, originalText);
+            }
             string text = originalText;
             if (String.IsNullOrEmpty(text))
             {
@@ -340,7 +364,7 @@ namespace DesktopAssistant
             // 3c. 安全复合句拆解（整句预校验：含任何禁区/Lume 写/旧组件则整句拒绝、0 执行；置于 IsUnsupportedOperation 之前）
             if (!query)
             {
-                RouteResult compoundEarly = TryHandleSafeCompoundFast(text);
+                RouteResult compoundEarly = TryHandleSafeCompoundFast(text, onEffectCompleted, cancellationToken);
                 if (compoundEarly != null) return Finish(compoundEarly, sw, originalText);
             }
 
@@ -374,7 +398,7 @@ namespace DesktopAssistant
             if (custom != null) return Finish(custom, sw, originalText);
 
             // 3d. 意图驱动一键场景切换与音乐类别智能决策
-            RouteResult scene = TryHandleSceneFast(text, offlineMode);
+            RouteResult scene = TryHandleSceneFast(text, offlineMode, onEffectCompleted, cancellationToken);
             if (scene != null) return Finish(scene, sw, originalText);
 
             // 4. L1 本地快通道（<300ms, 0 模型消耗）
@@ -388,15 +412,21 @@ namespace DesktopAssistant
             RouteResult pluginSkill = Skills.TryDispatch(new SkillRouteContext(originalText, text, allowLlm, offlineMode, nowLocalProvider()));
             if (pluginSkill != null) return Finish(pluginSkill, sw, originalText);
 
-            // 5. L1 智能通道（MiniMax-M3.1-Flash + 混合双轨 Function Calling）
+            // 5. L1 智能通道（MiniMax-M3.1-Flash + 混合双轨 Function Calling + 首句流式）
             string apiKey = allowLlm && !offlineMode && settingsStore != null ? settingsStore.ResolveMiniMaxApiKey() : "";
             if (allowLlm && !offlineMode && !String.IsNullOrWhiteSpace(apiKey))
             {
                 try
                 {
-                    RouteResult smart = RunLlmSmartPath(text, apiKey);
+                    if (cancellationToken.IsCancellationRequested)
+                        return Finish(BuildCancelledResult(null), sw, originalText);
+                    RouteResult smart = RunLlmSmartPath(text, apiKey, onSpokenSentence, cancellationToken);
                     if (smart != null && !String.IsNullOrWhiteSpace(smart.ReplyText))
                         return Finish(smart, sw, originalText);
+                }
+                catch (OperationCanceledException)
+                {
+                    return Finish(BuildCancelledResult(null), sw, originalText);
                 }
                 catch
                 {
@@ -404,9 +434,30 @@ namespace DesktopAssistant
                 }
             }
 
+            if (cancellationToken.IsCancellationRequested)
+                return Finish(BuildCancelledResult(null), sw, originalText);
+
             // 6. 断网 / 无 Key 本地兜底（天气共享缓存、本地待办、简单定时提醒）
             RouteResult fallback = TryOfflineFallback(text, offlineMode);
             return Finish(fallback, sw, originalText);
+        }
+
+        internal static RouteResult BuildCancelledResult(List<string> completedEffects)
+        {
+            List<string> effects = completedEffects != null ? new List<string>(completedEffects) : new List<string>();
+            string reply = effects.Count > 0
+                ? ("已取消后续操作。此前已完成：" + String.Join("；", effects.ToArray()) + "。")
+                : "已取消当前任务，未执行其他操作。";
+            return new RouteResult
+            {
+                Channel = RouteChannel.LocalFastPath,
+                IntentName = "task.cancelled",
+                CardTitle = "已取消任务",
+                CardSubtext = effects.Count > 0 ? ("已完成 " + effects.Count + " 项") : "未执行后续操作",
+                ReplyText = reply,
+                WasCancelled = true,
+                CompletedEffects = effects
+            };
         }
 
         internal static RouteResult Local(string intent, string title, string reply)

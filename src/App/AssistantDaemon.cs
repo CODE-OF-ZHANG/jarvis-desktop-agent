@@ -52,6 +52,7 @@ namespace DesktopAssistant
         private readonly AppCloseCoordinator appCloseCoordinator;
         private readonly FreefallDesktopRunner freefallRunner;
         private readonly MusicSearchCoordinator musicSearchCoordinator;
+        private readonly VoiceTurnCoordinator turnCoordinator;
 
         private readonly object turnLock = new object();
         private readonly Control uiInvoker;
@@ -59,6 +60,7 @@ namespace DesktopAssistant
         private volatile ListenerHost listenerHost;
         private GlobalHotkeyMonitor hotkeyMonitor;
         private GlobalHotkeyMonitor screenExplainHotkey;
+        private GlobalHotkeyMonitor stopHotkey;
         private NotifyIcon trayIcon;
         private ContextMenuStrip trayMenu;
         private Icon currentTrayIcon;
@@ -142,6 +144,18 @@ namespace DesktopAssistant
             this.appCloseCoordinator = new AppCloseCoordinator(NativeAppCloseBackend.Instance, null);
             this.freefallRunner = new FreefallDesktopRunner(this.settings, store);
             this.musicSearchCoordinator = new MusicSearchCoordinator(store, this.settings, this.launcher);
+            this.turnCoordinator = new VoiceTurnCoordinator(
+                this.settings,
+                this.settingsStore,
+                this.router,
+                this.island,
+                this.localBridge,
+                this.voice,
+                delegate { return listenerHost; },
+                delegate { return currentMode; },
+                delegate { return offline; },
+                delegate { return shuttingDown || sessionLocked || dndProbe.Probe().IsLocked; },
+                CancelExternalCoordinators);
             Action<int> listenDecisionCallback = delegate(int remaining)
             {
                 var h = listenerHost;
@@ -224,6 +238,32 @@ namespace DesktopAssistant
                 {
                     screenExplainHotkey.HotkeyPressed += OnScreenExplainHotkeyPressed;
                 }
+            }
+
+            if (!String.IsNullOrWhiteSpace(settings.StopHotkey) &&
+                !String.Equals(settings.StopHotkey, settings.Hotkey, StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(settings.StopHotkey, settings.ScreenExplainHotkey, StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(settings.StopHotkey, settings.TextHotkey, StringComparison.OrdinalIgnoreCase))
+            {
+                stopHotkey = new GlobalHotkeyMonitor(settings.StopHotkey);
+                if (stopHotkey.Start())
+                {
+                    stopHotkey.HotkeyPressed += OnStopHotkeyPressed;
+                }
+            }
+        }
+
+        private void OnStopHotkeyPressed()
+        {
+            if (shuttingDown) return;
+            if (localBridge.IsBusyCard || busyProcessing || turnCoordinator.HasActiveTurn)
+            {
+                turnCoordinator.CancelActiveTask("hotkey", false);
+                return;
+            }
+            if (voice.IsSpeaking)
+            {
+                turnCoordinator.StopSpeakingOnly("hotkey");
             }
         }
 
@@ -346,7 +386,16 @@ namespace DesktopAssistant
 
         private void OnHotkeyPressed()
         {
-            if (shuttingDown || currentMode == "off") return;
+            if (shuttingDown) return;
+
+            // 正在播报时按主快捷键直接毫秒级打断停播（即使处于关麦或语音唤醒模式）
+            if (voice.IsSpeaking && !pttRecording)
+            {
+                turnCoordinator.StopSpeakingOnly("hotkey");
+                return;
+            }
+
+            if (currentMode == "off") return;
 
             if (listenerHost == null || !listenerHost.IsRunning)
             {
@@ -402,6 +451,12 @@ namespace DesktopAssistant
         private void OnListenerEvent(ListenerEvent ev)
         {
             if (shuttingDown || ev == null) return;
+
+            if (ev.Type == "interrupt")
+            {
+                turnCoordinator.HandleListenerEvent(ev);
+                return;
+            }
 
             if (ev.Type == "ready")
             {
@@ -528,6 +583,8 @@ namespace DesktopAssistant
 
         private void HandlePureWake()
         {
+            if (shuttingDown) return;
+            turnCoordinator.CancelPreviousTurnForSwitch();
             lock (turnLock)
             {
                 if (shuttingDown) return;
@@ -600,21 +657,33 @@ namespace DesktopAssistant
             return true;
         }
 
-        private void StopActions()
+        private void CancelExternalCoordinators()
         {
-            router.Cancel();
             freefallRunner.CancelActive();
             actionCoordinator.CancelActive();
             appCloseCoordinator.CancelActive();
             musicSearchCoordinator.CancelActive();
         }
 
+        private InterruptOutcome StopActions(bool silent = false)
+        {
+            return turnCoordinator.CancelActiveTask("stop", silent);
+        }
+
         private bool StopRequested(string text)
         {
-            string t = (text ?? "").Trim().TrimEnd('。','！','!');
-            if (t != "停止" && t != "取消" && t != "停止操作" && t != "取消操作" && t != "停止组合" && t != "停下") return false;
-            StopActions();
-            return true;
+            VoiceInterruptKind kind = VoiceInterruptMatcher.Classify(text, settings.WakeWords);
+            if (kind == VoiceInterruptKind.StopSpeech)
+            {
+                turnCoordinator.StopSpeakingOnly("voice");
+                return true;
+            }
+            if (kind == VoiceInterruptKind.CancelTask)
+            {
+                turnCoordinator.CancelActiveTask("voice", false);
+                return true;
+            }
+            return false;
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
@@ -622,7 +691,7 @@ namespace DesktopAssistant
             if (e.Reason == SessionSwitchReason.SessionUnlock) sessionLocked = false;
             if (e.Reason != SessionSwitchReason.SessionLock) return;
             sessionLocked = true;
-            StopActions();
+            StopActions(true);
             localBridge.CancelActionCards();
             InvokeUi(delegate { if (activeCommandDialog != null) activeCommandDialog.Close(); });
         }
@@ -696,9 +765,10 @@ namespace DesktopAssistant
         {
             if (shuttingDown) return;
             shuttingDown = true;
-            StopActions();
+            StopActions(true);
             try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
             if (textHotkey != null) textHotkey.Dispose();
+            if (stopHotkey != null) { try { stopHotkey.Dispose(); } catch { } stopHotkey = null; }
 
             try { SystemEvents.SessionEnding -= OnSessionEnding; } catch { }
             if (wakeWaitReg != null) { try { wakeWaitReg.Unregister(null); } catch { } wakeWaitReg = null; }

@@ -63,6 +63,7 @@ namespace DesktopAssistant
         private bool disposed;
 
         public event Action<int> LocalFocusFinished;
+        public event Action<string, string, string> ActionResolved;
 
         public bool IsBusyCard
         {
@@ -307,11 +308,31 @@ namespace DesktopAssistant
                             delegate(string clicked, string status, string actionId)
                             {
                                 if (id != clicked || slot == null) return;
+                                bool shouldNotify = false;
+                                string resolvedStatus = String.IsNullOrWhiteSpace(status) ? "cancelled" : status.Trim().ToLowerInvariant();
+                                string resolvedAction = actionId ?? "";
                                 lock (confirmLock)
                                 {
                                     ConfirmResultInfo current;
-                                    if (localConfirms.TryGetValue(id, out current) && current == slot)
-                                        RecordLocalConfirmResolution(id, status, actionId);
+                                    if (localConfirms.TryGetValue(id, out current) && current == slot &&
+                                        String.Equals(current.Status, "pending", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        localConfirms[id] = new ConfirmResultInfo
+                                        {
+                                            ConfirmId = id,
+                                            Status = resolvedStatus,
+                                            ActionId = resolvedAction
+                                        };
+                                        shouldNotify = true;
+                                    }
+                                }
+                                if (shouldNotify)
+                                {
+                                    Action<string, string, string> handler = ActionResolved;
+                                    if (handler != null)
+                                    {
+                                        try { handler(id, resolvedStatus, resolvedAction); } catch { }
+                                    }
                                 }
                             });
                 }
@@ -354,6 +375,16 @@ namespace DesktopAssistant
                     if (activeActionId.Length != 0)
                         localConfirms[activeActionId] = new ConfirmResultInfo { ConfirmId = activeActionId, Status = "cancelled" };
                     activeActionId = "";
+                    List<string> pendingIds = new List<string>();
+                    foreach (KeyValuePair<string, ConfirmResultInfo> kv in localConfirms)
+                    {
+                        if (kv.Value != null && String.Equals(kv.Value.Status, "pending", StringComparison.OrdinalIgnoreCase))
+                            pendingIds.Add(kv.Key);
+                    }
+                    for (int i = 0; i < pendingIds.Count; i++)
+                    {
+                        localConfirms[pendingIds[i]] = new ConfirmResultInfo { ConfirmId = pendingIds[i], Status = "cancelled" };
+                    }
                 }
                 if (popupPresenter != null) popupPresenter.Clear();
             }
@@ -403,6 +434,9 @@ namespace DesktopAssistant
         {
             if (String.IsNullOrWhiteSpace(confirmId)) return;
             string key = confirmId.Trim();
+            string resolvedStatus = String.IsNullOrWhiteSpace(status) ? "cancelled" : status.Trim().ToLowerInvariant();
+            string resolvedAction = actionId ?? "";
+            bool transitioned = false;
             lock (confirmLock)
             {
                 ConfirmResultInfo existing;
@@ -414,9 +448,18 @@ namespace DesktopAssistant
                 localConfirms[key] = new ConfirmResultInfo
                 {
                     ConfirmId = key,
-                    Status = String.IsNullOrWhiteSpace(status) ? "cancelled" : status.Trim().ToLowerInvariant(),
-                    ActionId = actionId ?? ""
+                    Status = resolvedStatus,
+                    ActionId = resolvedAction
                 };
+                transitioned = true;
+            }
+            if (transitioned)
+            {
+                Action<string, string, string> handler = ActionResolved;
+                if (handler != null)
+                {
+                    try { handler(key, resolvedStatus, resolvedAction); } catch { }
+                }
             }
         }
 

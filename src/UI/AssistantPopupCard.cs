@@ -474,13 +474,21 @@ namespace DesktopAssistant
                     btn.Click += delegate
                     {
                         if (capturedConfirmId != activeConfirmId) return;
-                        string statusVal = String.Equals(capturedId, "cancel", StringComparison.OrdinalIgnoreCase)
-                            ? "cancelled"
-                            : "confirmed";
+                        bool isCancelLike =
+                            String.Equals(capturedId, "cancel", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(capturedId, "cancel_task", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(capturedId, "stop_speech", StringComparison.OrdinalIgnoreCase);
+                        string statusVal = isCancelLike ? "cancelled" : "confirmed";
                         if (!String.IsNullOrEmpty(capturedConfirmId) && activeActionCallback != null)
                         {
                             try { activeActionCallback(capturedConfirmId, statusVal, capturedId); } catch { }
                             activeConfirmId = "";
+                        }
+                        if (String.Equals(capturedId, "stop_speech", StringComparison.OrdinalIgnoreCase))
+                        {
+                            actionPanel.Children.Clear();
+                            actionPanel.Visibility = Visibility.Collapsed;
+                            return;
                         }
                         HideOnUi();
                     };

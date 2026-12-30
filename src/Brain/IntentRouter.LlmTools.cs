@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace DesktopAssistant
@@ -25,7 +26,7 @@ namespace DesktopAssistant
                 RegexOptions.IgnoreCase);
         }
 
-        private RouteResult RunLlmSmartPath(string userText, string apiKey)
+        private RouteResult RunLlmSmartPath(string userText, string apiKey, Action<string, string> onSpokenSentence, CancellationToken cancellationToken)
         {
             DateTime now = nowLocalProvider();
             List<LlmChatMessage> snapshotHistory = GetRecentHistorySnapshot();
@@ -42,21 +43,21 @@ namespace DesktopAssistant
             }
 
             string contextHint = shortContext.BuildSafePromptHint(GetNowUtc());
-            LlmChatResult chat = brain.ChatWithTools(
-                settings,
-                apiKey,
-                userText,
-                snapshotHistory,
-                tools,
-                delegate (LlmToolCall call)
-                {
-                    if (!tools.Exists(delegate (LlmToolDefinition t) { return t.Name == call.Name; }))
-                        return serializer.Serialize(new { ok = false, error = "blocked" });
-                    return ExecuteL1Tool(call, now);
-                },
-                now,
-                allowActionTools,
-                contextHint);
+            Func<LlmToolCall, string> execTool = delegate (LlmToolCall call)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!tools.Exists(delegate (LlmToolDefinition t) { return t.Name == call.Name; }))
+                    return serializer.Serialize(new { ok = false, error = "blocked" });
+                return ExecuteL1Tool(call, now);
+            };
+
+            LlmChatResult chat = (onSpokenSentence != null || cancellationToken.CanBeCanceled)
+                ? brain.ChatWithToolsStreaming(
+                    settings, apiKey, userText, snapshotHistory, tools, execTool,
+                    now, allowActionTools, contextHint, onSpokenSentence, cancellationToken)
+                : brain.ChatWithTools(
+                    settings, apiKey, userText, snapshotHistory, tools, execTool,
+                    now, allowActionTools, contextHint);
 
             if (String.IsNullOrWhiteSpace(chat.ReplyText))
                 return null;
@@ -70,6 +71,9 @@ namespace DesktopAssistant
                 CardSubtext = chat.ToolCallsUsed.Count > 0 ? ("工具：" + String.Join(" / ", chat.ToolCallsUsed.ToArray())) : chat.Model,
                 ReplyEmotion = chat.Emotion,
                 ReplyText = chat.ReplyText,
+                UsedStreaming = chat.UsedStreaming,
+                StreamingFallback = chat.StreamingFallback,
+                FirstSentenceLatencyMs = chat.FirstSentenceLatencyMs,
                 ToolsUsed = chat.ToolCallsUsed
             };
         }

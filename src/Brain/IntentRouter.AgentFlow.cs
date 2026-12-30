@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace DesktopAssistant
@@ -171,7 +172,7 @@ namespace DesktopAssistant
             return "";
         }
 
-        private RouteResult TryHandleSafeCompoundFast(string text)
+        private RouteResult TryHandleSafeCompoundFast(string text, Action<string> onEffectCompleted, CancellationToken cancellationToken)
         {
             List<string> steps;
             bool blocked;
@@ -195,6 +196,11 @@ namespace DesktopAssistant
             List<string> replies = new List<string>();
             for (int i = 0; i < steps.Count; i++)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return BuildCancelledResult(replies);
+                }
+
                 string step = steps[i];
                 string rewritten, resolvedApp;
                 if (shortContext.TryResolveCoreference(step, GetNowUtc(), out rewritten, out resolvedApp))
@@ -206,7 +212,18 @@ namespace DesktopAssistant
                     return sub;
                 }
                 if (sub != null && !String.IsNullOrWhiteSpace(sub.ReplyText))
-                    replies.Add(sub.ReplyText.TrimEnd('。'));
+                {
+                    string effectText = sub.ReplyText.TrimEnd('。');
+                    replies.Add(effectText);
+                    if (onEffectCompleted != null)
+                    {
+                        try { onEffectCompleted(effectText); } catch { }
+                    }
+                }
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return BuildCancelledResult(replies);
+                }
             }
 
             if (replies.Count == 0) return null;
@@ -216,7 +233,8 @@ namespace DesktopAssistant
                 IntentName = "compound.executed",
                 CardTitle = "复合指令完成",
                 CardSubtext = steps.Count + " 项动作",
-                ReplyText = String.Join("；", replies.ToArray()) + "。"
+                ReplyText = String.Join("；", replies.ToArray()) + "。",
+                CompletedEffects = replies
             };
         }
 
@@ -292,7 +310,7 @@ namespace DesktopAssistant
             };
         }
 
-        private RouteResult TryHandleSceneFast(string text, bool offlineMode)
+        private RouteResult TryHandleSceneFast(string text, bool offlineMode, Action<string> onEffectCompleted, CancellationToken cancellationToken)
         {
             string musicMoodHint;
             JarvisSceneKind kind = SceneAndCompoundPlanner.DetectScene(text, out musicMoodHint);
@@ -301,28 +319,37 @@ namespace DesktopAssistant
             if (kind == JarvisSceneKind.CodingWork)
             {
                 List<string> done = new List<string>();
+                Action<string> recordDone = delegate (string eff)
+                {
+                    done.Add(eff);
+                    if (onEffectCompleted != null) { try { onEffectCompleted(eff); } catch { } }
+                };
                 if (launcher != null)
                 {
+                    if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                     List<WhitelistAppEntry> devs = launcher.FindWhitelistByCategory("dev");
                     if (devs.Count > 0)
                     {
                         AppLaunchResult rDev = launcher.LaunchByQuery("打开 " + devs[0].Title, false, customAppStarter);
-                        if (rDev.Success) { done.Add("已打开 " + devs[0].Title); shortContext.RecordApp(devs[0].Title, "dev", "open", GetNowUtc()); }
+                        if (rDev.Success) { recordDone("已打开 " + devs[0].Title); shortContext.RecordApp(devs[0].Title, "dev", "open", GetNowUtc()); }
                     }
+                    if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                     List<WhitelistAppEntry> browsers = launcher.FindWhitelistByCategory("browser");
                     if (browsers.Count > 0)
                     {
                         AppLaunchResult rBr = launcher.LaunchByQuery("打开 " + browsers[0].Title, false, customAppStarter);
-                        if (rBr.Success) done.Add("已打开 " + browsers[0].Title);
+                        if (rBr.Success) recordDone("已打开 " + browsers[0].Title);
                     }
                 }
+                if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                 if (island != null)
                 {
-                    if (island.AudioSetVolume(25).Ok) done.Add("音量调至 25%");
+                    if (island.AudioSetVolume(25).Ok) recordDone("音量调至 25%");
+                    if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                     FocusStateInfo fSt;
                     if (!island.FocusGetState(out fSt).Ok || fSt == null || fSt.Status != "running")
                     {
-                        if (island.FocusStart(25).Ok) done.Add("已开启 25 分钟专注");
+                        if (island.FocusStart(25).Ok) recordDone("已开启 25 分钟专注");
                     }
                 }
                 string stylePref = features != null ? features.TryReadPreference("写代码音乐偏好") : "";
@@ -336,29 +363,38 @@ namespace DesktopAssistant
                     CardTitle = "写代码模式",
                     CardSubtext = "专注工作",
                     ReplyEmotion = "calm",
-                    ReplyText = summary
+                    ReplyText = summary,
+                    CompletedEffects = done
                 };
             }
 
             if (kind == JarvisSceneKind.Meeting)
             {
                 List<string> done = new List<string>();
+                Action<string> recordDone = delegate (string eff)
+                {
+                    done.Add(eff);
+                    if (onEffectCompleted != null) { try { onEffectCompleted(eff); } catch { } }
+                };
                 if (launcher != null)
                 {
+                    if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                     List<WhitelistAppEntry> meetings = launcher.FindWhitelistByCategory("meeting");
                     if (meetings.Count > 0)
                     {
                         AppLaunchResult rMtg = launcher.LaunchByQuery("打开 " + meetings[0].Title, false, customAppStarter);
-                        if (rMtg.Success) { done.Add("已打开 " + meetings[0].Title); shortContext.RecordApp(meetings[0].Title, "meeting", "open", GetNowUtc()); }
+                        if (rMtg.Success) { recordDone("已打开 " + meetings[0].Title); shortContext.RecordApp(meetings[0].Title, "meeting", "open", GetNowUtc()); }
                     }
                 }
+                if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                 if (island != null)
                 {
                     island.AudioSetMute(false);
-                    if (island.AudioSetVolume(50).Ok) done.Add("音量调至 50%");
+                    if (island.AudioSetVolume(50).Ok) recordDone("音量调至 50%");
                 }
+                if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                 meetingDndUntilUtc = GetNowUtc().AddMinutes(60);
-                done.Add("已开启 60 分钟会议静默免打扰");
+                recordDone("已开启 60 分钟会议静默免打扰");
                 return new RouteResult
                 {
                     Channel = RouteChannel.LocalFastPath,
@@ -366,16 +402,23 @@ namespace DesktopAssistant
                     CardTitle = "会议模式",
                     CardSubtext = "普通提醒静默",
                     ReplyEmotion = "calm",
-                    ReplyText = String.Join("，", done.ToArray()) + "。"
+                    ReplyText = String.Join("，", done.ToArray()) + "。",
+                    CompletedEffects = done
                 };
             }
 
             if (kind == JarvisSceneKind.RelaxBreak)
             {
                 List<string> done = new List<string>();
+                Action<string> recordDone = delegate (string eff)
+                {
+                    done.Add(eff);
+                    if (onEffectCompleted != null) { try { onEffectCompleted(eff); } catch { } }
+                };
                 IAppCloseBackend closeBackend = AppCloseBackend ?? NativeAppCloseBackend.Instance;
                 foreach (string workApp in new[] { "VS Code", "记事本" })
                 {
+                    if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                     AppCloseRequest req = AppCloser.ResolveRequest("关闭 " + workApp, AppCloseTier.GentleCloseWindow, workApp, launcher);
                     if (req != null && !req.IsProtected && closeBackend != null)
                     {
@@ -383,15 +426,16 @@ namespace DesktopAssistant
                         if (vis != null && vis.Count == 1)
                         {
                             AppCloseResult cr = AppCloser.ExecuteGentleClose(req, closeBackend);
-                            if (cr.Success) done.Add("已温和收起 " + req.DisplayName);
+                            if (cr.Success) recordDone("已温和收起 " + req.DisplayName);
                         }
                     }
                 }
 
+                if (cancellationToken.IsCancellationRequested) return BuildCancelledResult(done);
                 string openedMusic = TryOpenPreferredOrUniqueMusicApp();
                 if (!String.IsNullOrEmpty(openedMusic))
                 {
-                    done.Add("已打开 " + openedMusic);
+                    recordDone("已打开 " + openedMusic);
                     shortContext.SetSlot(SlotKind.AwaitingMusicMood, openedMusic, "music", null, GetNowUtc());
                     return new RouteResult
                     {
@@ -401,7 +445,8 @@ namespace DesktopAssistant
                         CardSubtext = openedMusic,
                         ReplyEmotion = "happy",
                         WantsFollowUpListen = true,
-                        ReplyText = String.Join("，", done.ToArray()) + "，辛苦了，想听点什么歌放松一下？"
+                        ReplyText = String.Join("，", done.ToArray()) + "，辛苦了，想听点什么歌放松一下？",
+                        CompletedEffects = done
                     };
                 }
 
@@ -412,7 +457,8 @@ namespace DesktopAssistant
                     CardTitle = "休息模式",
                     CardSubtext = "放松片刻",
                     ReplyEmotion = "happy",
-                    ReplyText = (done.Count > 0 ? String.Join("，", done.ToArray()) + "。" : "") + "辛苦了，先离开屏幕放松几分钟吧。"
+                    ReplyText = (done.Count > 0 ? String.Join("，", done.ToArray()) + "。" : "") + "辛苦了，先离开屏幕放松几分钟吧。",
+                    CompletedEffects = done
                 };
             }
 

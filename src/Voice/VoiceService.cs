@@ -10,6 +10,7 @@ using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -30,12 +31,324 @@ namespace DesktopAssistant
         public int ChunkCount { get; set; }
         public int CacheHits { get; set; }
         public long FirstChunkLatencyMs { get; set; }
+        public long FirstAudioStartMs { get; set; }
         public long TotalElapsedMs { get; set; }
+        public bool Interrupted { get; set; }
+        public int PlayedChunkCount { get; set; }
+        public int DiscardedChunkCount { get; set; }
+        public string ErrorMessage { get; set; }
         public List<TtsSynthesisResult> Chunks { get; set; }
 
         public SpeakBatchResult()
         {
+            FirstAudioStartMs = -1;
+            ErrorMessage = "";
             Chunks = new List<TtsSynthesisResult>();
+        }
+    }
+
+    internal sealed class SpeechSessionHandle : IDisposable
+    {
+        public readonly int Generation;
+        public readonly CancellationTokenSource Cts;
+        public CancellationToken Token { get { return Cts.Token; } }
+
+        public SpeechSessionHandle(int generation, CancellationTokenSource cts)
+        {
+            Generation = generation;
+            Cts = cts;
+        }
+
+        public void Dispose()
+        {
+            try { Cts.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 流式首句播报会话：边接收模型完整分句边并行预合成并顺序播报，支持任意时刻毫秒级打断并丢弃未播旧句。
+    /// </summary>
+    public sealed class VoiceStreamSession : IDisposable
+    {
+        private sealed class QueuedChunk
+        {
+            public string Text;
+            public Task<TtsSynthesisResult> SynthesisTask;
+        }
+
+        private readonly VoiceService owner;
+        private readonly AssistantSettings settings;
+        private readonly string apiKey;
+        private readonly string overrideVoiceId;
+        private readonly bool playAudio;
+        private readonly Action onBeforePlay;
+        private readonly Action onAfterPlay;
+        private readonly Action<string> onChunkStarting;
+        private readonly VoiceEmotionProfile tone;
+        private readonly Stopwatch clock;
+        private readonly SpeechSessionHandle session;
+
+        private readonly object queueLock = new object();
+        private readonly Queue<QueuedChunk> queue = new Queue<QueuedChunk>();
+        private readonly SemaphoreSlim itemSignal = new SemaphoreSlim(0);
+        private readonly Task consumerTask;
+
+        private bool inputCompleted;
+        private bool disposed;
+        private int totalChunks;
+        private int cacheHits;
+        private int playedChunks;
+        private int discardedChunks;
+        private long firstChunkLatencyMs = -1;
+        private long firstAudioStartMs = -1;
+        private string errorMessage = "";
+
+        public int SpeechGeneration { get { return session.Generation; } }
+        public bool IsCancellationRequested { get { return session.Token.IsCancellationRequested; } }
+
+        internal VoiceStreamSession(
+            VoiceService owner,
+            AssistantSettings settings,
+            string apiKey,
+            string overrideVoiceId,
+            bool playAudio,
+            Action onBeforePlay,
+            Action onAfterPlay,
+            Action<string> onChunkStarting,
+            VoiceEmotionProfile tone,
+            CancellationToken externalToken,
+            Stopwatch referenceClock)
+        {
+            this.owner = owner;
+            this.settings = settings;
+            this.apiKey = apiKey;
+            this.overrideVoiceId = overrideVoiceId;
+            this.playAudio = playAudio;
+            this.onBeforePlay = onBeforePlay;
+            this.onAfterPlay = onAfterPlay;
+            this.onChunkStarting = onChunkStarting;
+            this.tone = tone;
+            this.clock = referenceClock ?? Stopwatch.StartNew();
+            this.session = owner.BeginSpeechSession(externalToken);
+            this.consumerTask = Task.Factory.StartNew(RunConsumer, TaskCreationOptions.LongRunning);
+        }
+
+        public bool EnqueueSentence(string sentence)
+        {
+            if (String.IsNullOrWhiteSpace(sentence)) return false;
+            if (session.Token.IsCancellationRequested)
+            {
+                Interlocked.Increment(ref discardedChunks);
+                return false;
+            }
+            if (PrivateAnalysis.Sensitive(sentence))
+            {
+                Interlocked.Increment(ref discardedChunks);
+                return false;
+            }
+
+            List<string> chunks = VoiceService.SplitSentences(sentence, 25);
+            if (chunks.Count == 0) return false;
+
+            bool enqueuedAny = false;
+            lock (queueLock)
+            {
+                if (inputCompleted || disposed || session.Token.IsCancellationRequested)
+                {
+                    discardedChunks += chunks.Count;
+                    return false;
+                }
+
+                for (int i = 0; i < chunks.Count; i++)
+                {
+                    string chunkText = chunks[i];
+                    if (String.IsNullOrWhiteSpace(chunkText) || PrivateAnalysis.Sensitive(chunkText))
+                    {
+                        discardedChunks++;
+                        continue;
+                    }
+                    totalChunks++;
+                    CancellationToken ct = session.Token;
+                    Task<TtsSynthesisResult> synthTask = Task.Run(delegate
+                    {
+                        return owner.SynthesizeToCache(settings, apiKey, chunkText, overrideVoiceId, tone, ct);
+                    });
+                    queue.Enqueue(new QueuedChunk { Text = chunkText, SynthesisTask = synthTask });
+                    itemSignal.Release();
+                    enqueuedAny = true;
+                }
+            }
+            return enqueuedAny;
+        }
+
+        public void CompleteInput()
+        {
+            lock (queueLock)
+            {
+                if (inputCompleted) return;
+                inputCompleted = true;
+                itemSignal.Release();
+            }
+        }
+
+        public void Cancel()
+        {
+            owner.StopSpeechGeneration(session.Generation);
+            try { itemSignal.Release(); } catch { }
+        }
+
+        public SpeakBatchResult WaitForCompletion()
+        {
+            CompleteInput();
+            try { consumerTask.Wait(); } catch { }
+
+            SpeakBatchResult result = new SpeakBatchResult
+            {
+                ChunkCount = totalChunks,
+                CacheHits = cacheHits,
+                FirstChunkLatencyMs = firstChunkLatencyMs < 0 ? 0 : firstChunkLatencyMs,
+                FirstAudioStartMs = firstAudioStartMs,
+                TotalElapsedMs = clock.ElapsedMilliseconds,
+                Interrupted = session.Token.IsCancellationRequested,
+                PlayedChunkCount = playedChunks,
+                DiscardedChunkCount = discardedChunks,
+                ErrorMessage = errorMessage
+            };
+            Dispose();
+            return result;
+        }
+
+        private void RunConsumer()
+        {
+            bool playbackNotified = false;
+            try
+            {
+                while (true)
+                {
+                    if (session.Token.IsCancellationRequested) break;
+
+                    try
+                    {
+                        itemSignal.Wait(session.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    QueuedChunk next = null;
+                    lock (queueLock)
+                    {
+                        if (queue.Count > 0)
+                        {
+                            next = queue.Dequeue();
+                        }
+                        else if (inputCompleted)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (next == null) continue;
+                    if (session.Token.IsCancellationRequested)
+                    {
+                        Interlocked.Increment(ref discardedChunks);
+                        break;
+                    }
+
+                    TtsSynthesisResult synth = null;
+                    try
+                    {
+                        next.SynthesisTask.Wait(session.Token);
+                        synth = next.SynthesisTask.Result;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Interlocked.Increment(ref discardedChunks);
+                        break;
+                    }
+                    catch (AggregateException aex)
+                    {
+                        Exception inner = aex.Flatten().InnerException;
+                        if (inner is OperationCanceledException || session.Token.IsCancellationRequested)
+                        {
+                            Interlocked.Increment(ref discardedChunks);
+                            break;
+                        }
+                        if (String.IsNullOrEmpty(errorMessage))
+                            errorMessage = inner != null ? inner.Message : aex.Message;
+                        Interlocked.Increment(ref discardedChunks);
+                        continue;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (String.IsNullOrEmpty(errorMessage)) errorMessage = ex.Message;
+                        Interlocked.Increment(ref discardedChunks);
+                        continue;
+                    }
+
+                    if (synth == null || session.Token.IsCancellationRequested)
+                    {
+                        Interlocked.Increment(ref discardedChunks);
+                        break;
+                    }
+
+                    if (firstChunkLatencyMs < 0) firstChunkLatencyMs = clock.ElapsedMilliseconds;
+                    if (synth.FromCache) Interlocked.Increment(ref cacheHits);
+
+                    if (playAudio)
+                    {
+                        if (session.Token.IsCancellationRequested)
+                        {
+                            Interlocked.Increment(ref discardedChunks);
+                            break;
+                        }
+                        if (!playbackNotified)
+                        {
+                            playbackNotified = true;
+                            owner.MarkSpeaking(session.Generation, true);
+                            if (onBeforePlay != null)
+                            {
+                                try { onBeforePlay(); } catch { }
+                            }
+                        }
+                        if (onChunkStarting != null)
+                        {
+                            try { onChunkStarting(next.Text); } catch { }
+                        }
+                        if (firstAudioStartMs < 0) firstAudioStartMs = clock.ElapsedMilliseconds;
+                        owner.PlayAudioFileInternal(synth.WavPath, session.Token);
+                        Interlocked.Increment(ref playedChunks);
+                        if (session.Token.IsCancellationRequested) break;
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref playedChunks);
+                    }
+                }
+            }
+            finally
+            {
+                lock (queueLock)
+                {
+                    discardedChunks += queue.Count;
+                    queue.Clear();
+                }
+                owner.MarkSpeaking(session.Generation, false);
+                if (playbackNotified && onAfterPlay != null)
+                {
+                    try { onAfterPlay(); } catch { }
+                }
+                owner.EndSpeechSession(session);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            try { itemSignal.Dispose(); } catch { }
+            session.Dispose();
         }
     }
 
@@ -55,13 +368,28 @@ namespace DesktopAssistant
         private const int DefaultSampleRate = 32000;
         private const short DefaultChannels = 1;
         private const short DefaultBitsPerSample = 16;
+        private const uint SND_PURGE = 0x0040;
 
         [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
         private static extern int mciSendStringW(string command, StringBuilder buffer, int bufferSize, IntPtr hwndCallback);
 
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool PlaySoundW(string pszSound, IntPtr hmod, uint fdwSound);
+
         private readonly SettingsStore store;
         private readonly JavaScriptSerializer serializer;
         private readonly Func<string, string, string, int, string> postJsonFunc;
+        private readonly bool usesCustomPostJson;
+        private readonly Action<string, CancellationToken> customAudioPlayer;
+        private readonly Action<string, CancellationToken> customPrivateSpeaker;
+
+        private readonly object playbackLock = new object();
+        private int activeSpeechGeneration;
+        private CancellationTokenSource activeSpeechCts;
+        private volatile bool isSpeaking;
+
+        public bool IsSpeaking { get { return isSpeaking; } }
+        public int CurrentSpeechGeneration { get { return Volatile.Read(ref activeSpeechGeneration); } }
 
         static VoiceService()
         {
@@ -75,16 +403,134 @@ namespace DesktopAssistant
         }
 
         public VoiceService(SettingsStore store)
-            : this(store, null)
+            : this(store, null, null, null)
         {
         }
 
         internal VoiceService(SettingsStore store, Func<string, string, string, int, string> customPostJson)
+            : this(store, customPostJson, null, null)
+        {
+        }
+
+        internal VoiceService(
+            SettingsStore store,
+            Func<string, string, string, int, string> customPostJson,
+            Action<string, CancellationToken> customAudioPlayer,
+            Action<string, CancellationToken> customPrivateSpeaker = null)
         {
             this.store = store;
             this.serializer = new JavaScriptSerializer();
             this.serializer.MaxJsonLength = 64 * 1024 * 1024;
+            this.usesCustomPostJson = customPostJson != null;
             this.postJsonFunc = customPostJson ?? PostJson;
+            this.customAudioPlayer = customAudioPlayer;
+            this.customPrivateSpeaker = customPrivateSpeaker;
+        }
+
+        public int StopSpeaking()
+        {
+            CancellationTokenSource prev;
+            int nextGen;
+            lock (playbackLock)
+            {
+                activeSpeechGeneration++;
+                nextGen = activeSpeechGeneration;
+                prev = activeSpeechCts;
+                activeSpeechCts = null;
+                isSpeaking = false;
+            }
+            if (prev != null)
+            {
+                try { prev.Cancel(); } catch { }
+            }
+            StopNativeAudioIfNeeded();
+            return nextGen;
+        }
+
+        public void StopSpeechGeneration(int generation)
+        {
+            if (generation <= 0) return;
+            CancellationTokenSource target = null;
+            lock (playbackLock)
+            {
+                if (activeSpeechGeneration != generation) return;
+                activeSpeechGeneration++;
+                target = activeSpeechCts;
+                activeSpeechCts = null;
+                isSpeaking = false;
+            }
+            if (target != null)
+            {
+                try { target.Cancel(); } catch { }
+            }
+            StopNativeAudioIfNeeded();
+        }
+
+        internal SpeechSessionHandle BeginSpeechSession(CancellationToken externalToken)
+        {
+            CancellationTokenSource prev;
+            CancellationTokenSource linked = externalToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
+                : new CancellationTokenSource();
+            int gen;
+            lock (playbackLock)
+            {
+                prev = activeSpeechCts;
+                activeSpeechGeneration++;
+                gen = activeSpeechGeneration;
+                activeSpeechCts = linked;
+            }
+            if (prev != null)
+            {
+                try { prev.Cancel(); } catch { }
+                StopNativeAudioIfNeeded();
+            }
+            return new SpeechSessionHandle(gen, linked);
+        }
+
+        internal void MarkSpeaking(int generation, bool speaking)
+        {
+            lock (playbackLock)
+            {
+                if (activeSpeechGeneration == generation)
+                    isSpeaking = speaking;
+            }
+        }
+
+        internal void EndSpeechSession(SpeechSessionHandle handle)
+        {
+            if (handle == null) return;
+            lock (playbackLock)
+            {
+                if (activeSpeechGeneration == handle.Generation && activeSpeechCts == handle.Cts)
+                {
+                    activeSpeechCts = null;
+                    isSpeaking = false;
+                }
+            }
+        }
+
+        private void StopNativeAudioIfNeeded()
+        {
+            if (customAudioPlayer != null) return;
+            try { PlaySoundW(null, IntPtr.Zero, SND_PURGE); } catch { }
+        }
+
+        public VoiceStreamSession StartStreamingSpeech(
+            AssistantSettings settings,
+            string apiKey,
+            string overrideVoiceId,
+            bool playAudio,
+            Action onBeforePlay,
+            Action onAfterPlay,
+            Action<string> onChunkStarting,
+            VoiceEmotionProfile tone,
+            CancellationToken cancellationToken,
+            Stopwatch referenceClock = null)
+        {
+            return new VoiceStreamSession(
+                this, settings, apiKey, overrideVoiceId, playAudio,
+                onBeforePlay, onAfterPlay, onChunkStarting, tone, cancellationToken, referenceClock);
         }
 
         private static void ComputeEffectiveVoiceParams(
@@ -140,34 +586,76 @@ namespace DesktopAssistant
 
         internal void SpeakPrivate(AssistantSettings settings, string text)
         {
+            SpeakPrivate(settings, text, CancellationToken.None);
+        }
+
+        internal void SpeakPrivate(AssistantSettings settings, string text, CancellationToken cancellationToken)
+        {
             if (settings.MuteTts || !settings.ReadPrivateAloud || String.IsNullOrWhiteSpace(text)) return;
-            object speech = null;
-            try
+            if (cancellationToken.IsCancellationRequested) return;
+
+            using (SpeechSessionHandle session = BeginSpeechSession(cancellationToken))
             {
-                speech = Activator.CreateInstance(Type.GetTypeFromProgID("SAPI.SpVoice", true));
-                ((dynamic)speech).Speak(text, 16); // SVSFIsNotXML
-                return;
+                if (session.Token.IsCancellationRequested) return;
+                MarkSpeaking(session.Generation, true);
+                try
+                {
+                    if (customPrivateSpeaker != null)
+                    {
+                        customPrivateSpeaker(text, session.Token);
+                        return;
+                    }
+
+                    object speech = null;
+                    try
+                    {
+                        speech = Activator.CreateInstance(Type.GetTypeFromProgID("SAPI.SpVoice", true));
+                        // SVSFlagsAsync (1) | SVSFIsNotXML (16) 支持毫秒级打断
+                        ((dynamic)speech).Speak(text, 17);
+                        while (!((dynamic)speech).WaitUntilDone(25))
+                        {
+                            if (session.Token.IsCancellationRequested)
+                            {
+                                try { ((dynamic)speech).Speak("", 3); } catch { } // SVSFlagsAsync | SVSFPurgeBeforeSpeak
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    catch { if (!settings.AllowPrivateCloudSpeech) return; }
+                    finally { if (speech != null) Marshal.FinalReleaseComObject(speech); }
+
+                    if (session.Token.IsCancellationRequested || PrivateAnalysis.Sensitive(text)) return;
+                    Synthesize(settings, store.ResolveMiniMaxApiKey(), text, null, true, null, session.Token);
+                }
+                finally
+                {
+                    MarkSpeaking(session.Generation, false);
+                    EndSpeechSession(session);
+                }
             }
-            catch { if (!settings.AllowPrivateCloudSpeech) return; }
-            finally { if (speech != null) Marshal.FinalReleaseComObject(speech); }
-            if (PrivateAnalysis.Sensitive(text)) return;
-            Synthesize(settings, store.ResolveMiniMaxApiKey(), text, null, true, null);
         }
 
         public TtsSynthesisResult SynthesizeToCache(AssistantSettings settings, string apiKey, string text, string overrideVoiceId)
         {
-            return Synthesize(settings, apiKey, text, overrideVoiceId, false, null);
+            return Synthesize(settings, apiKey, text, overrideVoiceId, false, null, CancellationToken.None);
         }
 
         public TtsSynthesisResult SynthesizeToCache(AssistantSettings settings, string apiKey, string text, string overrideVoiceId, VoiceEmotionProfile tone)
         {
-            return Synthesize(settings, apiKey, text, overrideVoiceId, false, tone);
+            return Synthesize(settings, apiKey, text, overrideVoiceId, false, tone, CancellationToken.None);
         }
 
-        private TtsSynthesisResult Synthesize(AssistantSettings settings, string apiKey, string text, string overrideVoiceId, bool privatePlayback, VoiceEmotionProfile tone)
+        internal TtsSynthesisResult SynthesizeToCache(AssistantSettings settings, string apiKey, string text, string overrideVoiceId, VoiceEmotionProfile tone, CancellationToken cancellationToken)
+        {
+            return Synthesize(settings, apiKey, text, overrideVoiceId, false, tone, cancellationToken);
+        }
+
+        private TtsSynthesisResult Synthesize(AssistantSettings settings, string apiKey, string text, string overrideVoiceId, bool privatePlayback, VoiceEmotionProfile tone, CancellationToken cancellationToken)
         {
             if (settings == null) throw new ArgumentNullException("settings");
             if (String.IsNullOrWhiteSpace(text)) throw new ArgumentException("合成文本不能为空。", "text");
+            cancellationToken.ThrowIfCancellationRequested();
 
             string voiceId = !String.IsNullOrWhiteSpace(overrideVoiceId) ? overrideVoiceId.Trim() : (settings.VoiceId ?? "").Trim();
             if (String.IsNullOrWhiteSpace(voiceId))
@@ -229,7 +717,13 @@ namespace DesktopAssistant
                 { "channel", DefaultChannels }
             };
 
-            string respBody = postJsonFunc(url, apiKey, serializer.Serialize(payload), 60000);
+            string jsonBody = serializer.Serialize(payload);
+            cancellationToken.ThrowIfCancellationRequested();
+            string respBody = (!usesCustomPostJson && cancellationToken.CanBeCanceled)
+                ? PostJsonCancellable(url, apiKey, jsonBody, 60000, cancellationToken)
+                : postJsonFunc(url, apiKey, jsonBody, 60000);
+            cancellationToken.ThrowIfCancellationRequested();
+
             Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(respBody);
             CheckBaseResp(root, "T2A v2");
 
@@ -243,12 +737,32 @@ namespace DesktopAssistant
             {
                 try
                 {
-                    using (var stream = new MemoryStream(wavBytes))
-                    using (var player = new SoundPlayer(stream)) player.PlaySync();
+                    if (!cancellationToken.IsCancellationRequested)
+                    {
+                        if (customAudioPlayer != null)
+                        {
+                            customAudioPlayer("<private-memory-wav>", cancellationToken);
+                        }
+                        else
+                        {
+                            using (var stream = new MemoryStream(wavBytes))
+                            using (var player = new SoundPlayer(stream))
+                            using (CancellationTokenRegistration reg = cancellationToken.Register(delegate
+                            {
+                                try { player.Stop(); } catch { }
+                                try { PlaySoundW(null, IntPtr.Zero, SND_PURGE); } catch { }
+                            }))
+                            {
+                                if (!cancellationToken.IsCancellationRequested)
+                                    player.PlaySync();
+                            }
+                        }
+                    }
                 }
                 finally { Array.Clear(wavBytes, 0, wavBytes.Length); Array.Clear(audioRaw, 0, audioRaw.Length); }
                 return null;
             }
+            cancellationToken.ThrowIfCancellationRequested();
             SettingsStore.WriteAllBytesAtomic(wavPath, wavBytes);
             sw.Stop();
 
@@ -272,7 +786,7 @@ namespace DesktopAssistant
             Action onBeforePlay,
             Action onAfterPlay)
         {
-            return SpeakSegmented(settings, apiKey, text, overrideVoiceId, playAudio, onBeforePlay, onAfterPlay, null);
+            return SpeakSegmented(settings, apiKey, text, overrideVoiceId, playAudio, onBeforePlay, onAfterPlay, null, CancellationToken.None, null, null);
         }
 
         public SpeakBatchResult SpeakSegmented(
@@ -285,54 +799,135 @@ namespace DesktopAssistant
             Action onAfterPlay,
             VoiceEmotionProfile tone)
         {
+            return SpeakSegmented(settings, apiKey, text, overrideVoiceId, playAudio, onBeforePlay, onAfterPlay, tone, CancellationToken.None, null, null);
+        }
+
+        public SpeakBatchResult SpeakSegmented(
+            AssistantSettings settings,
+            string apiKey,
+            string text,
+            string overrideVoiceId,
+            bool playAudio,
+            Action onBeforePlay,
+            Action onAfterPlay,
+            VoiceEmotionProfile tone,
+            CancellationToken cancellationToken,
+            Action<string> onChunkStarting = null,
+            Stopwatch referenceClock = null)
+        {
             List<string> chunks = SplitSentences(text, 25);
             SpeakBatchResult batch = new SpeakBatchResult { ChunkCount = chunks.Count };
             if (chunks.Count == 0) return batch;
-
-            Stopwatch totalSw = Stopwatch.StartNew();
-            Task<TtsSynthesisResult> nextTask = Task.Run(delegate
+            if (cancellationToken.IsCancellationRequested)
             {
-                return SynthesizeToCache(settings, apiKey, chunks[0], overrideVoiceId, tone);
-            });
+                batch.Interrupted = true;
+                batch.DiscardedChunkCount = chunks.Count;
+                return batch;
+            }
 
-            bool playbackNotified = false;
-            try
+            Stopwatch totalSw = referenceClock ?? Stopwatch.StartNew();
+            using (SpeechSessionHandle session = BeginSpeechSession(cancellationToken))
             {
-                for (int i = 0; i < chunks.Count; i++)
+                CancellationToken ct = session.Token;
+                Task<TtsSynthesisResult> nextTask = Task.Run(delegate
                 {
-                    TtsSynthesisResult current = nextTask.GetAwaiter().GetResult();
-                    if (i == 0) batch.FirstChunkLatencyMs = totalSw.ElapsedMilliseconds;
-                    if (current.FromCache) batch.CacheHits++;
-                    batch.Chunks.Add(current);
+                    return SynthesizeToCache(settings, apiKey, chunks[0], overrideVoiceId, tone, ct);
+                });
 
-                    // 后台预合成下一句，压缩段间停顿
-                    if (i + 1 < chunks.Count)
+                bool playbackNotified = false;
+                try
+                {
+                    for (int i = 0; i < chunks.Count; i++)
                     {
-                        string nextText = chunks[i + 1];
-                        nextTask = Task.Run(delegate
+                        if (ct.IsCancellationRequested)
                         {
-                            return SynthesizeToCache(settings, apiKey, nextText, overrideVoiceId, tone);
-                        });
-                    }
-
-                    if (playAudio)
-                    {
-                        if (!playbackNotified && onBeforePlay != null)
-                        {
-                            playbackNotified = true;
-                            onBeforePlay();
+                            batch.Interrupted = true;
+                            batch.DiscardedChunkCount = chunks.Count - i;
+                            break;
                         }
-                        PlayAudioFile(current.WavPath);
+
+                        TtsSynthesisResult current;
+                        try
+                        {
+                            nextTask.Wait(ct);
+                            current = nextTask.Result;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            batch.Interrupted = true;
+                            batch.DiscardedChunkCount = chunks.Count - i;
+                            break;
+                        }
+                        catch (AggregateException aex)
+                        {
+                            Exception inner = aex.Flatten().InnerException;
+                            if (inner is OperationCanceledException || ct.IsCancellationRequested)
+                            {
+                                batch.Interrupted = true;
+                                batch.DiscardedChunkCount = chunks.Count - i;
+                                break;
+                            }
+                            throw inner ?? aex;
+                        }
+
+                        if (ct.IsCancellationRequested)
+                        {
+                            batch.Interrupted = true;
+                            batch.DiscardedChunkCount = chunks.Count - i;
+                            break;
+                        }
+
+                        if (i == 0) batch.FirstChunkLatencyMs = totalSw.ElapsedMilliseconds;
+                        if (current.FromCache) batch.CacheHits++;
+                        batch.Chunks.Add(current);
+
+                        // 后台预合成下一句，压缩段间停顿
+                        if (i + 1 < chunks.Count && !ct.IsCancellationRequested)
+                        {
+                            string nextText = chunks[i + 1];
+                            nextTask = Task.Run(delegate
+                            {
+                                return SynthesizeToCache(settings, apiKey, nextText, overrideVoiceId, tone, ct);
+                            });
+                        }
+
+                        if (playAudio)
+                        {
+                            if (!playbackNotified)
+                            {
+                                playbackNotified = true;
+                                MarkSpeaking(session.Generation, true);
+                                if (onBeforePlay != null) onBeforePlay();
+                            }
+                            if (onChunkStarting != null)
+                            {
+                                try { onChunkStarting(chunks[i]); } catch { }
+                            }
+                            if (batch.FirstAudioStartMs < 0) batch.FirstAudioStartMs = totalSw.ElapsedMilliseconds;
+                            PlayAudioFileInternal(current.WavPath, ct);
+                            batch.PlayedChunkCount++;
+                            if (ct.IsCancellationRequested)
+                            {
+                                batch.Interrupted = true;
+                                batch.DiscardedChunkCount = chunks.Count - (i + 1);
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            batch.PlayedChunkCount++;
+                        }
                     }
                 }
-            }
-            finally
-            {
-                if (playbackNotified && onAfterPlay != null)
-                    onAfterPlay();
+                finally
+                {
+                    MarkSpeaking(session.Generation, false);
+                    if (playbackNotified && onAfterPlay != null)
+                        onAfterPlay();
+                    EndSpeechSession(session);
+                }
             }
 
-            totalSw.Stop();
             batch.TotalElapsedMs = totalSw.ElapsedMilliseconds;
             return batch;
         }
@@ -405,8 +1000,25 @@ namespace DesktopAssistant
             };
         }
 
+        internal void PlayAudioFileInternal(string path, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested) return;
+            if (customAudioPlayer != null)
+            {
+                customAudioPlayer(path, cancellationToken);
+                return;
+            }
+            PlayAudioFile(path, cancellationToken);
+        }
+
         public static void PlayAudioFile(string path)
         {
+            PlayAudioFile(path, CancellationToken.None);
+        }
+
+        public static void PlayAudioFile(string path, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested) return;
             if (String.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 throw new FileNotFoundException("待播放音频文件不存在：" + path, path);
 
@@ -414,13 +1026,19 @@ namespace DesktopAssistant
             if (ext == ".wav")
             {
                 using (SoundPlayer player = new SoundPlayer(path))
+                using (CancellationTokenRegistration reg = cancellationToken.Register(delegate
                 {
+                    try { player.Stop(); } catch { }
+                    try { PlaySoundW(null, IntPtr.Zero, SND_PURGE); } catch { }
+                }))
+                {
+                    if (cancellationToken.IsCancellationRequested) return;
                     player.PlaySync();
                 }
                 return;
             }
 
-            // MP3 等格式走系统内置 winmm MCI（零第三方依赖）
+            // MP3 等格式走系统内置 winmm MCI（零第三方依赖，轮询支持取消打断）
             string alias = "jarvis_" + Guid.NewGuid().ToString("N").Substring(0, 8);
             StringBuilder errBuf = new StringBuilder(128);
             int openRes = mciSendStringW("open \"" + path + "\" type mpegvideo alias " + alias, errBuf, errBuf.Capacity, IntPtr.Zero);
@@ -428,7 +1046,27 @@ namespace DesktopAssistant
                 throw new InvalidOperationException("系统 MCI 打开试听音频失败（错误码 " + openRes + "），文件已保存至：" + path);
             try
             {
-                mciSendStringW("play " + alias + " wait", errBuf, errBuf.Capacity, IntPtr.Zero);
+                if (!cancellationToken.CanBeCanceled)
+                {
+                    mciSendStringW("play " + alias + " wait", errBuf, errBuf.Capacity, IntPtr.Zero);
+                }
+                else
+                {
+                    mciSendStringW("play " + alias, errBuf, errBuf.Capacity, IntPtr.Zero);
+                    StringBuilder statusBuf = new StringBuilder(64);
+                    while (!cancellationToken.IsCancellationRequested)
+                    {
+                        statusBuf.Clear();
+                        mciSendStringW("status " + alias + " mode", statusBuf, statusBuf.Capacity, IntPtr.Zero);
+                        if (!String.Equals(statusBuf.ToString().Trim(), "playing", StringComparison.OrdinalIgnoreCase))
+                            break;
+                        cancellationToken.WaitHandle.WaitOne(20);
+                    }
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        mciSendStringW("stop " + alias, errBuf, errBuf.Capacity, IntPtr.Zero);
+                    }
+                }
             }
             finally
             {
@@ -621,13 +1259,19 @@ namespace DesktopAssistant
 
         private static string PostJson(string url, string apiKey, string jsonBody, int timeoutMs)
         {
+            return PostJsonCancellable(url, apiKey, jsonBody, timeoutMs, CancellationToken.None);
+        }
+
+        private static string PostJsonCancellable(string url, string apiKey, string jsonBody, int timeoutMs, CancellationToken cancellationToken)
+        {
             using (HttpClient client = new HttpClient())
             {
                 client.Timeout = TimeSpan.FromMilliseconds(timeoutMs);
                 client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
                 using (StringContent content = new StringContent(jsonBody, Encoding.UTF8, "application/json"))
                 {
-                    HttpResponseMessage resp = client.PostAsync(url, content).GetAwaiter().GetResult();
+                    HttpResponseMessage resp = client.PostAsync(url, content, cancellationToken).GetAwaiter().GetResult();
+                    cancellationToken.ThrowIfCancellationRequested();
                     string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                     if (!resp.IsSuccessStatusCode)
                     {

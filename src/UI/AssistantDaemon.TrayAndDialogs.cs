@@ -53,6 +53,7 @@ namespace DesktopAssistant
             menuMuteTts = new ToolStripMenuItem("静音语音播报", null, delegate
             {
                 settings.MuteTts = !settings.MuteTts;
+                if (settings.MuteTts) turnCoordinator.StopSpeakingOnly("tray_mute");
                 SaveSettingsQuiet();
                 RefreshTrayStatus();
             });
@@ -285,7 +286,13 @@ namespace DesktopAssistant
             };
 
             var stop = new Button { Text = "停止", Left = 504, Top = 68, Width = 72, Height = 26, FlatStyle = FlatStyle.Flat };
-            stop.Click += delegate { StopActions(); output.Text = "已请求停止。"; };
+            stop.Click += delegate
+            {
+                InterruptOutcome outcome = StopActions();
+                output.Text = !String.IsNullOrWhiteSpace(outcome.Summary) ? outcome.Summary : "已请求停止。";
+                sendBtn.Enabled = true;
+                input.Focus();
+            };
             dlg.KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Escape) { stop.PerformClick(); e.SuppressKeyPress = true; }
@@ -321,7 +328,23 @@ namespace DesktopAssistant
                 string q = (input.Text ?? "").Trim();
                 if (String.IsNullOrEmpty(q)) return;
                 input.Text = "";
-                if (StopRequested(q)) { output.Text = "已请求停止。"; return; }
+                VoiceInterruptKind directInterrupt = VoiceInterruptMatcher.Classify(q, settings.WakeWords);
+                if (directInterrupt == VoiceInterruptKind.StopSpeech)
+                {
+                    InterruptOutcome stopOut = turnCoordinator.StopSpeakingOnly("dialog");
+                    output.Text = stopOut.Summary;
+                    sendBtn.Enabled = true;
+                    input.Focus();
+                    return;
+                }
+                if (directInterrupt == VoiceInterruptKind.CancelTask)
+                {
+                    InterruptOutcome cancelOut = turnCoordinator.CancelActiveTask("dialog", false);
+                    output.Text = cancelOut.Summary;
+                    sendBtn.Enabled = true;
+                    input.Focus();
+                    return;
+                }
                 output.Text = "正在处理…";
                 sendBtn.Enabled = false;
                 IntPtr textSource = dlg.Handle;
@@ -369,22 +392,68 @@ namespace DesktopAssistant
                         InvokeUi(delegate { if (!dlg.IsDisposed) { output.Text = "请先完成或取消当前确认。"; sendBtn.Enabled = true; } });
                         return;
                     }
-                    RouteResult r;
+
+                    // 切换新任务前先无锁打断上一轮播报与流式请求
+                    turnCoordinator.CancelPreviousTurnForSwitch();
+
+                    TurnExecutionResult turnRes;
                     List<string> liveLog = new List<string>();
-                    try
+                    lock (turnLock)
                     {
-                        r = RouteWithSearchProgress(q, true, delegate (string stageTitle, string stageDetail)
+                        busyProcessing = true;
+                        visualListeningActive = false;
+                        try
                         {
-                            liveLog.Add("• [" + stageTitle + "] " + stageDetail);
-                            string logSnap = String.Join("\r\n", liveLog.ToArray());
-                            InvokeUi(delegate
+                            turnRes = turnCoordinator.ExecuteTurn(
+                                q,
+                                true,
+                                delegate (string stageTitle, string stageDetail)
+                                {
+                                    liveLog.Add("• [" + stageTitle + "] " + stageDetail);
+                                    string logSnap = String.Join("\r\n", liveLog.ToArray());
+                                    InvokeUi(delegate
+                                    {
+                                        if (!dlg.IsDisposed) output.Text = logSnap;
+                                    });
+                                },
+                                delegate (string streamedSoFar)
+                                {
+                                    InvokeUi(delegate
+                                    {
+                                        if (!dlg.IsDisposed) output.Text = "[流式回复中]\r\n" + streamedSoFar;
+                                    });
+                                });
+                        }
+                        catch
+                        {
+                            turnRes = new TurnExecutionResult
                             {
-                                if (!dlg.IsDisposed) output.Text = logSnap;
-                            });
-                        });
+                                RouteResult = IntentRouter.Local("local.error", "未完成", "无法处理本次请求，请检查数据目录或权限。")
+                            };
+                        }
+                        finally
+                        {
+                            busyProcessing = false;
+                        }
                     }
-                    catch { r = IntentRouter.Local("local.error", "未完成", "无法处理本次请求，请检查数据目录或权限。"); }
+
                     if (sessionLocked || shuttingDown || dlg.IsDisposed) return;
+
+                    if (turnRes.TaskCancelled)
+                    {
+                        InvokeUi(delegate
+                        {
+                            if (!dlg.IsDisposed)
+                            {
+                                output.Text = turnRes.CancelSummary;
+                                sendBtn.Enabled = true;
+                                input.Focus();
+                            }
+                        });
+                        return;
+                    }
+
+                    RouteResult r = turnRes.RouteResult ?? IntentRouter.Local("local.error", "未完成", "无法处理本次请求。");
                     if (r.Channel == RouteChannel.L2ScreenExplain)
                     {
                         InvokeUi(delegate { if (!dlg.IsDisposed) dlg.Hide(); });
@@ -471,26 +540,17 @@ namespace DesktopAssistant
                         return;
                     }
 
-                    bool micOwned = currentMode == "voice";
-                    int dlgCardTtl = Math.Max(6500, Math.Min(15000, 4500 + (r.ReplyText ?? "").Length * 75));
-                    island.SetAssistantState("card", r.CardTitle, r.ReplyText, r.CardSubtext, 0, dlgCardTtl, micOwned, "", r.Actions, false);
                     InvokeUi(delegate
                     {
                         if (!dlg.IsDisposed)
                         {
                             string processHeader = liveLog.Count > 0 ? (String.Join("\r\n", liveLog.ToArray()) + "\r\n\r\n") : "";
-                            output.Text = String.Format("{0}[{1} | {2}ms]\r\n{3}", processHeader, r.Channel, r.ElapsedMs, r.ReplyText);
+                            string voiceNote = !String.IsNullOrEmpty(turnRes.VoiceError) ? ("\r\n[语音提示] " + turnRes.VoiceError) : "";
+                            output.Text = String.Format("{0}[{1} | {2}ms]\r\n{3}{4}", processHeader, r.Channel, r.ElapsedMs, r.ReplyText, voiceNote);
                             sendBtn.Enabled = true;
                             input.Focus();
                         }
                     });
-                    if (!r.PrivateReply)
-                    {
-                        string spoken = r.EffectiveSpokenText;
-                        VoiceEmotionProfile tone = DynamicToneResolver.Resolve(
-                            settings, r.ReplyEmotion, r.Channel, r.IntentName, q, spoken, DateTime.Now);
-                        SpeakSafe(spoken, tone);
-                    }
                 });
             };
 

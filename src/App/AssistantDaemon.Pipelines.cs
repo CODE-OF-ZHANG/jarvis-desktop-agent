@@ -117,101 +117,32 @@ namespace DesktopAssistant
             }
         }
 
-        // 只在检索服务完成校验并上报真实进度后显示检索词、启动过渡语。
-        private RouteResult RouteWithSearchProgress(string text, bool speakReply, Action<string, string> updateDialog)
-        {
-            Task transition = null;
-            bool micOwned = currentMode == "voice";
-            RouteResult result = router.Route(text, !offline, offline, delegate (string title, string detail)
-            {
-                if (shuttingDown || sessionLocked) return;
-                island.SetAssistantState("thinking", title, detail, "实时检索进度", 0, 18000, micOwned, "", null, false);
-                if (updateDialog != null) updateDialog(title, detail);
-
-                string query;
-                if (transition == null && speakReply && !settings.MuteTts && WebSearchService.TryParseWebSearchQuery(text, out query))
-                {
-                    string lead = DynamicToneResolver.PickSearchTransitionAck(settings.Persona, DateTime.Now, query);
-                    VoiceEmotionProfile tone = DynamicToneResolver.Resolve(settings, "calm", RouteChannel.LocalFastPath, "web.search_start", text, lead, DateTime.Now);
-                    transition = Task.Factory.StartNew(delegate { SpeakSafe(lead, tone); });
-                }
-            });
-            if (transition != null) { try { transition.Wait(4500); } catch (AggregateException) { } }
-            return result;
-        }
-
         private void ProcessUtterance(string utterance, bool speakReply)
         {
             if (String.IsNullOrWhiteSpace(utterance) || shuttingDown || StopRequested(utterance) ||
                 localBridge.IsBusyCard || router.Analysis.Locked()) return;
 
+            // 切换到新指令时，先无锁中断旧播报与流式请求，避免旧音频阻塞 turnLock
+            turnCoordinator.CancelPreviousTurnForSwitch();
+
             RouteResult preCheck = null;
             lock (turnLock)
             {
-                if (shuttingDown) return;
+                if (shuttingDown || sessionLocked) return;
                 busyProcessing = true;
                 visualListeningActive = false;
-                bool micOwned = currentMode == "voice";
                 try
                 {
-                    island.SetAssistantState("thinking", "贾维斯", "正在处理…", "", 0, 15000, micOwned, "", null, false);
-                    RouteResult res = RouteWithSearchProgress(utterance, speakReply, null);
-
-                    if (res.Channel == RouteChannel.L2ScreenExplain || res.Channel == RouteChannel.L2ActionRequest ||
-                        res.Channel == RouteChannel.AppCloseConfirm || res.Channel == RouteChannel.MusicSearchAction)
+                    TurnExecutionResult turnRes = turnCoordinator.ExecuteTurn(utterance, speakReply, null, null);
+                    RouteResult res = turnRes != null ? turnRes.RouteResult : null;
+                    if (res != null && !turnRes.TaskCancelled &&
+                        (res.Channel == RouteChannel.L2ScreenExplain ||
+                         res.Channel == RouteChannel.L2ActionRequest ||
+                         res.Channel == RouteChannel.AppCloseConfirm ||
+                         res.Channel == RouteChannel.MusicSearchAction))
                     {
                         preCheck = res;
                     }
-                    else
-                    {
-                        string reply = String.IsNullOrWhiteSpace(res.ReplyText) ? "已完成。" : res.ReplyText;
-                        string spoken = res.EffectiveSpokenText;
-
-                        int cardTtl = Math.Max(6000, Math.Min(15000, 4500 + reply.Length * 75));
-                        island.SetAssistantState(
-                            "card",
-                            String.IsNullOrWhiteSpace(res.CardTitle) ? "贾维斯" : res.CardTitle,
-                            reply,
-                            res.CardSubtext ?? "",
-                            0,
-                            cardTtl,
-                            micOwned,
-                            "",
-                            res.Actions,
-                            false);
-
-                        if (speakReply)
-                        {
-                            VoiceEmotionProfile tone = DynamicToneResolver.Resolve(
-                                settings,
-                                res.ReplyEmotion,
-                                res.Channel,
-                                res.IntentName,
-                                utterance,
-                                spoken,
-                                DateTime.Now);
-                            if (!res.PrivateReply) SpeakSafe(spoken, tone);
-                            if (currentMode == "voice" && !shuttingDown && !sessionLocked &&
-                                listenerHost != null && listenerHost.VoiceListenerReady &&
-                                (res.WantsFollowUpListen ||
-                                 res.Channel == RouteChannel.LlmSmartPath ||
-                                 (res.IntentName ?? "").StartsWith("app.", StringComparison.Ordinal) ||
-                                 res.IntentName == "local.windows" ||
-                                 (res.IntentName ?? "").StartsWith("scene.", StringComparison.Ordinal) ||
-                                 (res.IntentName ?? "").StartsWith("music.", StringComparison.Ordinal)))
-                            {
-                                listenerHost.StartFollowUpWindow(res.WantsFollowUpListen ? 10000 : 8000);
-                            }
-                        }
-                        else if (settings.EnableSoundEffects)
-                        {
-                            VoiceService.PlayChime(false);
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    island.SetAssistantState("card", "贾维斯", "处理指令时遇到一点问题：" + ex.Message, "", 0, 5000, micOwned, "", null, false);
                 }
                 finally
                 {
@@ -419,15 +350,8 @@ namespace DesktopAssistant
 
         private void SpeakPrivate(string text)
         {
-            if (offline || settings.MuteTts || !settings.ReadPrivateAloud || router.Analysis.Locked()) return;
-            ListenerHost h = listenerHost;
-            try
-            {
-                if (h != null) h.Hold();
-                voice.SpeakPrivate(settings, text);
-            }
-            catch { }
-            finally { if (h != null && h.IsRunning) h.Resume(); }
+            if (router.Analysis.Locked()) return;
+            turnCoordinator.SpeakPrivateStandalone(text);
         }
 
         private void SpeakSafe(string text)
@@ -437,37 +361,13 @@ namespace DesktopAssistant
 
         private void SpeakSafe(string text, VoiceEmotionProfile tone)
         {
-            if (offline || sessionLocked || String.IsNullOrWhiteSpace(text) || settings.MuteTts) return;
-            string apiKey = settingsStore.ResolveMiniMaxApiKey();
-            if (String.IsNullOrWhiteSpace(settings.VoiceId) || String.IsNullOrWhiteSpace(apiKey))
-                return;
-
-            ListenerHost host = listenerHost;
             try
             {
-                voice.SpeakSegmented(
-                    settings,
-                    apiKey,
-                    text,
-                    null,
-                    true,
-                    delegate
-                    {
-                        if (host != null && host.IsRunning) host.Hold();
-                    },
-                    delegate
-                    {
-                        if (host != null && host.IsRunning) host.Resume();
-                    },
-                    tone);
+                turnCoordinator.SpeakStandalone(text, tone);
             }
             catch
             {
-                // 断网或额度不足时静默降级：助手文字卡仍正常显示，确保释放监听锁
-                if (host != null && host.IsRunning)
-                {
-                    try { host.Resume(); } catch { }
-                }
+                // 断网或额度不足时静默降级：助手文字卡仍正常显示
             }
         }
 

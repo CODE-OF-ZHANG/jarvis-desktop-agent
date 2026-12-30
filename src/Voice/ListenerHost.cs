@@ -123,6 +123,101 @@ namespace DesktopAssistant
         }
     }
 
+    public enum VoiceInterruptKind
+    {
+        None = 0,
+        StopSpeech = 1,
+        CancelTask = 2
+    }
+
+    /// <summary>
+    /// 严格区分「不用说了」（仅停播）与「取消任务」（停止后续操作）口令，防止普通指令与播报回声误触发。
+    /// </summary>
+    public static class VoiceInterruptMatcher
+    {
+        private static readonly string[] LeadingFillers = new[]
+        {
+            "好了", "行了", "先", "请", "麻烦", "给我", "帮我"
+        };
+
+        private static readonly HashSet<string> StopSpeechExact = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "不用说了", "别说了", "不要说了", "不用再说了", "别再说了",
+            "不用念了", "别念了", "不要念了", "不用读了", "别读了",
+            "停止播报", "停播", "停止朗读", "停止说话", "停嘴", "闭嘴",
+            "够了", "好了够了", "安静", "安静点", "闭嘴吧", "别说了吧", "不用说了吧"
+        };
+
+        private static readonly HashSet<string> CancelTaskExact = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "取消任务", "停止任务", "终止任务", "中断任务",
+            "取消操作", "停止操作", "停止执行", "取消执行", "停止组合",
+            "别做了", "不要做了", "不用做了",
+            "取消吧", "算了取消", "算了取消吧",
+            "停止", "取消", "停下", "停下来"
+        };
+
+        public static VoiceInterruptKind Classify(string text)
+        {
+            bool hadWake;
+            return Classify(text, null, out hadWake);
+        }
+
+        public static VoiceInterruptKind Classify(string text, IEnumerable<string> customWakeWords)
+        {
+            bool hadWake;
+            return Classify(text, customWakeWords, out hadWake);
+        }
+
+        public static VoiceInterruptKind Classify(string text, IEnumerable<string> customWakeWords, out bool hadWakePrefix)
+        {
+            hadWakePrefix = false;
+            if (String.IsNullOrWhiteSpace(text)) return VoiceInterruptKind.None;
+
+            string candidate = text.Trim();
+            WakeParseResult wake = WakeMatcher.Parse(candidate, customWakeWords);
+            if (wake.Triggered)
+            {
+                hadWakePrefix = true;
+                candidate = wake.Command;
+            }
+
+            string norm = WakeMatcher.Normalize(candidate);
+            if (String.IsNullOrEmpty(norm)) return VoiceInterruptKind.None;
+
+            if (StopSpeechExact.Contains(norm)) return VoiceInterruptKind.StopSpeech;
+            if (CancelTaskExact.Contains(norm)) return VoiceInterruptKind.CancelTask;
+
+            // 允许单层口语前缀（如「好了不用说了」「请取消任务」），但不做宽松子串匹配以防回声误触
+            for (int i = 0; i < LeadingFillers.Length; i++)
+            {
+                string f = LeadingFillers[i];
+                if (norm.Length > f.Length && norm.StartsWith(f, StringComparison.Ordinal))
+                {
+                    string rest = norm.Substring(f.Length);
+                    if (StopSpeechExact.Contains(rest)) return VoiceInterruptKind.StopSpeech;
+                    if (CancelTaskExact.Contains(rest)) return VoiceInterruptKind.CancelTask;
+                }
+            }
+
+            return VoiceInterruptKind.None;
+        }
+    }
+
+    internal interface IListenerController
+    {
+        bool IsRunning { get; }
+        bool VoiceListenerReady { get; }
+        event Action<ListenerEvent> EventReceived;
+        void Hold();
+        void Resume();
+        int BeginPlaybackBargeIn(string echoHint);
+        void UpdatePlaybackEchoHint(int generation, string echoHint);
+        void EndPlaybackBargeIn(int generation);
+        void StartFollowUpWindow(int durationMs);
+        void ListenForDecision(int remainingMs);
+    }
+
     public sealed class ListenerEvent
     {
         public string Type { get; set; }
@@ -170,7 +265,7 @@ namespace DesktopAssistant
     /// <summary>
     /// 独立离线语音子进程托管器（通过匿名管道 JSONL 与 listener\listen.py 通信）。
     /// </summary>
-    public sealed class ListenerHost : IDisposable
+    public sealed class ListenerHost : IListenerController, IDisposable
     {
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
         private readonly string pythonPath;
@@ -185,6 +280,8 @@ namespace DesktopAssistant
         private int wakeCount;
         private int decisionGeneration;
         private long decisionUntil;
+        private int bargeInGeneration;
+        private volatile bool bargeInActive;
 
         public event Action<ListenerEvent> EventReceived;
         public event Action<string> ErrorLineReceived;
@@ -304,8 +401,77 @@ namespace DesktopAssistant
             }
         }
 
-        public void Hold() { SendCommand("hold", null); }
+        public void Hold()
+        {
+            lock (writeLock)
+            {
+                bargeInActive = false;
+                Interlocked.Increment(ref bargeInGeneration);
+                SendCommand("hold", null);
+            }
+        }
+
         public void Resume() { SendCommand("resume", null); }
+
+        public int BeginPlaybackBargeIn(string echoHint)
+        {
+            lock (writeLock)
+            {
+                int generation = Interlocked.Increment(ref bargeInGeneration);
+                bargeInActive = true;
+                string safeHint = SanitizeEchoHint(echoHint);
+                SendCommand(serializer.Serialize(new
+                {
+                    cmd = "barge_in",
+                    active = true,
+                    generation = generation,
+                    echo_text = safeHint
+                }), null);
+                return generation;
+            }
+        }
+
+        public void UpdatePlaybackEchoHint(int generation, string echoHint)
+        {
+            if (generation <= 0) return;
+            lock (writeLock)
+            {
+                if (!bargeInActive || generation != Volatile.Read(ref bargeInGeneration)) return;
+                string safeHint = SanitizeEchoHint(echoHint);
+                if (String.IsNullOrEmpty(safeHint)) return;
+                SendCommand(serializer.Serialize(new
+                {
+                    cmd = "barge_in_hint",
+                    generation = generation,
+                    echo_text = safeHint
+                }), null);
+            }
+        }
+
+        public void EndPlaybackBargeIn(int generation)
+        {
+            lock (writeLock)
+            {
+                int current = Volatile.Read(ref bargeInGeneration);
+                if (generation > 0 && generation != current) return;
+                bargeInActive = false;
+                Interlocked.Increment(ref bargeInGeneration);
+                SendCommand(serializer.Serialize(new
+                {
+                    cmd = "barge_in",
+                    active = false,
+                    generation = generation > 0 ? generation : current
+                }), null);
+            }
+        }
+
+        private static string SanitizeEchoHint(string text)
+        {
+            if (String.IsNullOrWhiteSpace(text) || PrivateAnalysis.Sensitive(text)) return "";
+            string trimmed = text.Trim();
+            return trimmed.Length > 120 ? trimmed.Substring(0, 120) : trimmed;
+        }
+
         public void StartFollowUpWindow(int durationMs)
         {
             int clamped = Math.Max(0, Math.Min(12000, durationMs));
@@ -316,6 +482,8 @@ namespace DesktopAssistant
             lock (writeLock)
             {
                 Interlocked.Exchange(ref decisionUntil, 0);
+                bargeInActive = false;
+                Interlocked.Increment(ref bargeInGeneration);
                 SendCommand("mode", mode);
             }
         }
@@ -326,6 +494,8 @@ namespace DesktopAssistant
             int ms = Math.Max(0, Math.Min(15000, remainingMs));
             lock (writeLock)
             {
+                bargeInActive = false;
+                Interlocked.Increment(ref bargeInGeneration);
                 int generation = Interlocked.Increment(ref decisionGeneration);
                 Interlocked.Exchange(ref decisionUntil, ms == 0 ? 0 : Stopwatch.GetTimestamp() + ms * Stopwatch.Frequency / 1000);
                 SendCommand(serializer.Serialize(new { cmd = "listen_decision", remaining_ms = ms, generation = generation }), null);
@@ -336,6 +506,8 @@ namespace DesktopAssistant
         public void Stop()
         {
             Interlocked.Exchange(ref decisionUntil, 0);
+            bargeInActive = false;
+            Interlocked.Increment(ref bargeInGeneration);
             if (process == null) return;
             try
             {
@@ -378,6 +550,20 @@ namespace DesktopAssistant
                     if (ev.Type == "transcript" && ev.GetString("source") == "decision" &&
                         (Stopwatch.GetTimestamp() >= Interlocked.Read(ref decisionUntil) ||
                          ev.GetInt("generation") != Volatile.Read(ref decisionGeneration))) continue;
+                    // 播报打断事件严格绑定当前 generation，丢弃旧音频和迟到回调，且单轮仅放行一次。
+                    if (ev.Type == "interrupt")
+                    {
+                        bool accepted = false;
+                        lock (writeLock)
+                        {
+                            if (bargeInActive && ev.GetInt("generation") == Volatile.Read(ref bargeInGeneration))
+                            {
+                                bargeInActive = false;
+                                accepted = true;
+                            }
+                        }
+                        if (!accepted) continue;
+                    }
                     // listen.py 在输入流成功打开后才报告 voice 就绪。仅记状态与次数，不留语音或文本。
                     if (ev.Type == "ready")
                     {
@@ -387,7 +573,7 @@ namespace DesktopAssistant
                     else if (ev.Type == "state")
                     {
                         string state = ev.GetString("state");
-                        voiceListenerReady = ready && (state == "listening" || state == "followup");
+                        voiceListenerReady = ready && (state == "listening" || state == "followup" || state == "barge_in");
                     }
                     else if (ev.Type == "error")
                     {

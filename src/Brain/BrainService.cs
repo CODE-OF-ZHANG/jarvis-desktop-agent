@@ -3,11 +3,13 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace DesktopAssistant
@@ -113,14 +115,192 @@ namespace DesktopAssistant
         public string Emotion { get; set; }
         public List<string> ToolCallsUsed { get; set; }
         public long ElapsedMs { get; set; }
+        public long FirstSentenceLatencyMs { get; set; }
+        public bool UsedStreaming { get; set; }
+        public bool StreamingFallback { get; set; }
         public string Model { get; set; }
 
         public LlmChatResult()
         {
             ReplyText = "";
             Emotion = "";
+            FirstSentenceLatencyMs = -1;
             ToolCallsUsed = new List<string>();
             Model = "";
+        }
+    }
+
+    /// <summary>
+    /// 流式首句切分器：在 token 逐片到达时实时剔除 &lt;think&gt;...&lt;/think&gt; 与 [emotion:...] 标签，
+    /// 识别首个完整且可安全播报的结论句立即输出，拦截疑似敏感凭证。
+    /// </summary>
+    public sealed class StreamingSentenceSplitter
+    {
+        private readonly StringBuilder pending = new StringBuilder();
+        private readonly StringBuilder visible = new StringBuilder();
+        private bool inThinkBlock;
+        private bool emotionResolved;
+        private string detectedEmotion = "";
+
+        public string DetectedEmotion { get { return detectedEmotion; } }
+
+        public void AppendDelta(string delta, Action<string, string> onSentence)
+        {
+            if (String.IsNullOrEmpty(delta)) return;
+            pending.Append(delta);
+            ConsumePending();
+            TryEmitCompleteSentences(onSentence, false);
+        }
+
+        public void Flush(Action<string, string> onSentence)
+        {
+            if (!inThinkBlock && pending.Length > 0)
+            {
+                visible.Append(pending.ToString());
+                pending.Clear();
+            }
+            TryEmitCompleteSentences(onSentence, true);
+        }
+
+        private void ConsumePending()
+        {
+            while (pending.Length > 0)
+            {
+                string buf = pending.ToString();
+                if (inThinkBlock)
+                {
+                    int closeIdx = buf.IndexOf("</think>", StringComparison.OrdinalIgnoreCase);
+                    if (closeIdx >= 0)
+                    {
+                        pending.Remove(0, closeIdx + 8);
+                        inThinkBlock = false;
+                        continue;
+                    }
+                    // 仅保留末尾可能被切开的 "</think" 前缀，避免无限缓存思考文本
+                    if (buf.Length > 7)
+                        pending.Remove(0, buf.Length - 7);
+                    break;
+                }
+
+                int openIdx = buf.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+                if (openIdx >= 0)
+                {
+                    if (openIdx > 0) visible.Append(buf, 0, openIdx);
+                    pending.Remove(0, openIdx + 7);
+                    inThinkBlock = true;
+                    continue;
+                }
+
+                int partialIdx = FindPartialTagSuffix(buf, "<think>");
+                if (partialIdx >= 0)
+                {
+                    if (partialIdx > 0) visible.Append(buf, 0, partialIdx);
+                    pending.Remove(0, partialIdx);
+                    break;
+                }
+
+                visible.Append(buf);
+                pending.Clear();
+            }
+        }
+
+        private static int FindPartialTagSuffix(string text, string tag)
+        {
+            int maxCheck = Math.Min(text.Length, tag.Length - 1);
+            for (int len = maxCheck; len >= 1; len--)
+            {
+                int start = text.Length - len;
+                if (String.Compare(text, start, tag, 0, len, StringComparison.OrdinalIgnoreCase) == 0)
+                    return start;
+            }
+            return -1;
+        }
+
+        private void TryEmitCompleteSentences(Action<string, string> onSentence, bool flushAll)
+        {
+            if (visible.Length == 0) return;
+
+            if (!emotionResolved)
+            {
+                string cur = visible.ToString();
+                string trimmedStart = cur.TrimStart();
+                if (!flushAll && trimmedStart.StartsWith("[", StringComparison.Ordinal) &&
+                    trimmedStart.IndexOf(']') < 0 && trimmedStart.Length < 28)
+                {
+                    return;
+                }
+
+                string emo;
+                string stripped = DynamicToneResolver.ExtractEmotionTag(cur, out emo);
+                if (!String.IsNullOrEmpty(emo))
+                {
+                    detectedEmotion = emo;
+                    visible.Clear();
+                    visible.Append(stripped);
+                    emotionResolved = true;
+                }
+                else if (flushAll || !trimmedStart.StartsWith("[", StringComparison.Ordinal) ||
+                         trimmedStart.IndexOf(']') >= 0 || trimmedStart.Length >= 28)
+                {
+                    emotionResolved = true;
+                }
+            }
+
+            while (visible.Length > 0)
+            {
+                string cur = visible.ToString();
+                int cutIdx = FindSentenceBoundary(cur);
+                if (cutIdx < 0)
+                {
+                    if (!flushAll) break;
+                    cutIdx = cur.Length - 1;
+                }
+
+                string rawSeg = cur.Substring(0, cutIdx + 1);
+                visible.Remove(0, cutIdx + 1);
+
+                string inlineEmo;
+                string clean = BrainService.SanitizeSpokenReply(rawSeg);
+                clean = DynamicToneResolver.ExtractEmotionTag(clean, out inlineEmo);
+                if (String.IsNullOrEmpty(detectedEmotion) && !String.IsNullOrEmpty(inlineEmo))
+                    detectedEmotion = inlineEmo;
+
+                if (String.IsNullOrWhiteSpace(clean)) continue;
+                if (PrivateAnalysis.Sensitive(clean)) continue;
+
+                if (onSentence != null)
+                    onSentence(clean, detectedEmotion);
+            }
+        }
+
+        private static int FindSentenceBoundary(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch == '。' || ch == '！' || ch == '？' || ch == '!' || ch == '?' || ch == '；' || ch == ';' || ch == '\n')
+                {
+                    if (i >= 1) return i;
+                }
+                else if (ch == '.' && i >= 8)
+                {
+                    bool prevDigit = Char.IsDigit(text[i - 1]);
+                    bool nextDigit = i + 1 < text.Length && Char.IsDigit(text[i + 1]);
+                    bool nextSpace = i + 1 < text.Length && Char.IsWhiteSpace(text[i + 1]);
+                    if (!prevDigit && !nextDigit && nextSpace) return i;
+                }
+            }
+
+            // 超长无句号分句：满 36 字后在逗号处提前切出，避免首句长时间卡住
+            if (text.Length >= 36)
+            {
+                for (int i = 12; i < text.Length; i++)
+                {
+                    char ch = text[i];
+                    if (ch == '，' || ch == ',') return i;
+                }
+            }
+            return -1;
         }
     }
 
@@ -137,6 +317,8 @@ namespace DesktopAssistant
 
         private readonly JavaScriptSerializer serializer;
         private readonly Func<string, string, string, int, string> postJsonFunc;
+        private readonly Func<string, string, string, int, CancellationToken, Action<string>, bool> streamPostFunc;
+        private readonly bool usesCustomPostJson;
 
         static BrainService()
         {
@@ -149,13 +331,22 @@ namespace DesktopAssistant
             }
         }
 
-        public BrainService() : this(null) { }
+        public BrainService() : this(null, null) { }
 
         public BrainService(Func<string, string, string, int, string> customPostJson)
+            : this(customPostJson, null)
+        {
+        }
+
+        internal BrainService(
+            Func<string, string, string, int, string> customPostJson,
+            Func<string, string, string, int, CancellationToken, Action<string>, bool> customStreamPost)
         {
             serializer = new JavaScriptSerializer();
             serializer.MaxJsonLength = 32 * 1024 * 1024;
+            usesCustomPostJson = customPostJson != null;
             postJsonFunc = customPostJson ?? DefaultPostJson;
+            streamPostFunc = customStreamPost ?? (customPostJson == null ? (Func<string, string, string, int, CancellationToken, Action<string>, bool>)DefaultPostJsonStream : null);
         }
 
         public static string BuildPersonaSystemPrompt(string persona, DateTime nowLocal)
@@ -221,10 +412,51 @@ namespace DesktopAssistant
             bool allowActionTools,
             string contextHint)
         {
+            return ChatWithToolsCore(settings, apiKey, userText, history, tools, toolExecutor, nowLocal, allowActionTools, contextHint, false, null, CancellationToken.None);
+        }
+
+        public LlmChatResult ChatWithToolsStreaming(
+            AssistantSettings settings,
+            string apiKey,
+            string userText,
+            List<LlmChatMessage> history,
+            List<LlmToolDefinition> tools,
+            Func<LlmToolCall, string> toolExecutor,
+            DateTime nowLocal,
+            bool allowActionTools,
+            string contextHint,
+            Action<string, string> onSentenceReady,
+            CancellationToken cancellationToken)
+        {
+            return ChatWithToolsCore(settings, apiKey, userText, history, tools, toolExecutor, nowLocal, allowActionTools, contextHint, true, onSentenceReady, cancellationToken);
+        }
+
+        private sealed class StreamToolCallBuilder
+        {
+            public string Id = "";
+            public string Name = "";
+            public StringBuilder Args = new StringBuilder();
+        }
+
+        private LlmChatResult ChatWithToolsCore(
+            AssistantSettings settings,
+            string apiKey,
+            string userText,
+            List<LlmChatMessage> history,
+            List<LlmToolDefinition> tools,
+            Func<LlmToolCall, string> toolExecutor,
+            DateTime nowLocal,
+            bool allowActionTools,
+            string contextHint,
+            bool preferStreaming,
+            Action<string, string> onSentenceReady,
+            CancellationToken cancellationToken)
+        {
             if (settings == null) throw new ArgumentNullException("settings");
             if (String.IsNullOrWhiteSpace(userText)) throw new ArgumentException("用户输入不能为空。", "userText");
             if (String.IsNullOrWhiteSpace(apiKey))
                 throw new InvalidOperationException("未配置 MiniMax API Key。");
+            cancellationToken.ThrowIfCancellationRequested();
 
             string model = String.IsNullOrWhiteSpace(settings.ChatModel) ? "MiniMax-M3.1-Flash" : settings.ChatModel.Trim();
             string apiBase = String.IsNullOrWhiteSpace(settings.MiniMaxApiBase) ? "https://api.minimax.cn/v1" : settings.MiniMaxApiBase.TrimEnd('/');
@@ -285,9 +517,15 @@ namespace DesktopAssistant
 
             LlmChatResult result = new LlmChatResult { Model = model };
             Stopwatch sw = Stopwatch.StartNew();
+            bool tryStream = preferStreaming && streamPostFunc != null;
+            if (preferStreaming && streamPostFunc == null)
+            {
+                result.StreamingFallback = true;
+            }
 
             for (int round = 0; round < 3; round++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Dictionary<string, object> payload = new Dictionary<string, object>
                 {
                     { "model", model },
@@ -311,7 +549,77 @@ namespace DesktopAssistant
                     payload["max_tokens"] = 1024;
                 }
 
-                string respBody = postJsonFunc(url, apiKey, serializer.Serialize(payload), 25000);
+                if (tryStream)
+                {
+                    payload["stream"] = true;
+                    string streamReply;
+                    string streamEmotion;
+                    List<LlmToolCall> streamCalls;
+                    List<Dictionary<string, object>> rawStreamToolCalls;
+                    bool streamedOk = TryRunStreamingRound(
+                        url, apiKey, serializer.Serialize(payload), 25000, sw,
+                        onSentenceReady, cancellationToken, result,
+                        out streamReply, out streamEmotion, out streamCalls, out rawStreamToolCalls);
+
+                    if (streamedOk)
+                    {
+                        result.UsedStreaming = true;
+                        if (streamCalls.Count > 0 && toolExecutor != null && round < 2)
+                        {
+                            Dictionary<string, object> assistantTurn = new Dictionary<string, object>
+                            {
+                                { "role", "assistant" },
+                                { "content", streamReply ?? "" },
+                                { "tool_calls", rawStreamToolCalls }
+                            };
+                            messages.Add(assistantTurn);
+
+                            for (int c = 0; c < streamCalls.Count; c++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                LlmToolCall call = streamCalls[c];
+                                result.ToolCallsUsed.Add(call.Name);
+                                string toolOutput;
+                                try
+                                {
+                                    toolOutput = toolExecutor(call) ?? "{}";
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception)
+                                {
+                                    toolOutput = serializer.Serialize(new Dictionary<string, object> { { "ok", false }, { "error", "tool_unavailable" } });
+                                }
+                                messages.Add(new Dictionary<string, object>
+                                {
+                                    { "role", "tool" },
+                                    { "tool_call_id", call.Id },
+                                    { "name", call.Name },
+                                    { "content", toolOutput }
+                                });
+                            }
+                            continue;
+                        }
+
+                        result.ReplyText = streamReply;
+                        result.Emotion = streamEmotion;
+                        break;
+                    }
+
+                    // 模型或代理不支持流式：清除 stream 字段并无缝回退至分句非流式，单独记录标记
+                    payload.Remove("stream");
+                    tryStream = false;
+                    result.UsedStreaming = false;
+                    result.StreamingFallback = true;
+                }
+
+                string jsonBody = serializer.Serialize(payload);
+                string respBody = (!usesCustomPostJson && cancellationToken.CanBeCanceled)
+                    ? DefaultPostJsonCancellable(url, apiKey, jsonBody, 25000, cancellationToken)
+                    : postJsonFunc(url, apiKey, jsonBody, 25000);
+                cancellationToken.ThrowIfCancellationRequested();
                 Dictionary<string, object> assistantMsg = ExtractFirstAssistantMessage(respBody);
 
                 List<LlmToolCall> calls = ExtractToolCalls(assistantMsg);
@@ -327,12 +635,17 @@ namespace DesktopAssistant
 
                     for (int c = 0; c < calls.Count; c++)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         LlmToolCall call = calls[c];
                         result.ToolCallsUsed.Add(call.Name);
                         string toolOutput;
                         try
                         {
                             toolOutput = toolExecutor(call) ?? "{}";
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
                         }
                         catch (Exception)
                         {
@@ -362,6 +675,200 @@ namespace DesktopAssistant
             sw.Stop();
             result.ElapsedMs = sw.ElapsedMilliseconds;
             return result;
+        }
+
+        private bool TryRunStreamingRound(
+            string url,
+            string apiKey,
+            string jsonBody,
+            int timeoutMs,
+            Stopwatch sw,
+            Action<string, string> onSentenceReady,
+            CancellationToken cancellationToken,
+            LlmChatResult result,
+            out string finalReply,
+            out string finalEmotion,
+            out List<LlmToolCall> toolCalls,
+            out List<Dictionary<string, object>> rawToolCalls)
+        {
+            finalReply = "";
+            finalEmotion = "";
+            toolCalls = new List<LlmToolCall>();
+            rawToolCalls = new List<Dictionary<string, object>>();
+
+            StringBuilder fullRaw = new StringBuilder();
+            StreamingSentenceSplitter splitter = new StreamingSentenceSplitter();
+            SortedDictionary<int, StreamToolCallBuilder> tcMap = new SortedDictionary<int, StreamToolCallBuilder>();
+            bool sawToolCalls = false;
+            bool sawAnyChunk = false;
+
+            Action<string, string> emitSentence = delegate (string sentence, string emo)
+            {
+                if (cancellationToken.IsCancellationRequested) return;
+                if (result.FirstSentenceLatencyMs < 0)
+                    result.FirstSentenceLatencyMs = sw.ElapsedMilliseconds;
+                if (onSentenceReady != null)
+                    onSentenceReady(sentence, emo);
+            };
+
+            bool ok;
+            try
+            {
+                ok = streamPostFunc(url, apiKey, jsonBody, timeoutMs, cancellationToken, delegate (string rawLine)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (String.IsNullOrWhiteSpace(rawLine)) return;
+                    string line = rawLine.Trim();
+                    if (line.StartsWith(":", StringComparison.Ordinal)) return;
+                    if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                        line = line.Substring(5).Trim();
+                    if (String.IsNullOrEmpty(line) || line == "[DONE]") return;
+
+                    Dictionary<string, object> chunk = serializer.Deserialize<Dictionary<string, object>>(line);
+                    if (chunk == null) return;
+                    sawAnyChunk = true;
+
+                    object brObj;
+                    if (chunk.TryGetValue("base_resp", out brObj))
+                    {
+                        Dictionary<string, object> br = brObj as Dictionary<string, object>;
+                        if (br != null && br.ContainsKey("status_code") && br["status_code"] != null)
+                        {
+                            int code = Convert.ToInt32(br["status_code"]);
+                            if (code != 0)
+                            {
+                                string msgText = br.ContainsKey("status_msg") ? Convert.ToString(br["status_msg"]) : "";
+                                throw new InvalidOperationException(String.Format("对话接口业务错误 [{0}] {1}", code, msgText));
+                            }
+                        }
+                    }
+
+                    object choicesObj;
+                    if (!chunk.TryGetValue("choices", out choicesObj) || choicesObj == null) return;
+                    object[] choices = choicesObj as object[];
+                    if (choices == null)
+                    {
+                        ArrayList al = choicesObj as ArrayList;
+                        if (al != null) choices = al.ToArray();
+                    }
+                    if (choices == null || choices.Length == 0) return;
+
+                    Dictionary<string, object> first = choices[0] as Dictionary<string, object>;
+                    if (first == null) return;
+
+                    Dictionary<string, object> delta = null;
+                    if (first.ContainsKey("delta")) delta = first["delta"] as Dictionary<string, object>;
+                    else if (first.ContainsKey("message")) delta = first["message"] as Dictionary<string, object>;
+                    if (delta == null) return;
+
+                    object tcObj;
+                    if (delta.TryGetValue("tool_calls", out tcObj) && tcObj != null)
+                    {
+                        IEnumerable items = tcObj as IEnumerable;
+                        if (items != null)
+                        {
+                            foreach (object rawTc in items)
+                            {
+                                Dictionary<string, object> tcDict = rawTc as Dictionary<string, object>;
+                                if (tcDict == null) continue;
+                                sawToolCalls = true;
+                                int idx = GetInt(tcDict, "index");
+                                StreamToolCallBuilder builder;
+                                if (!tcMap.TryGetValue(idx, out builder))
+                                {
+                                    builder = new StreamToolCallBuilder();
+                                    tcMap[idx] = builder;
+                                }
+                                string id = GetStr(tcDict, "id");
+                                if (!String.IsNullOrEmpty(id)) builder.Id = id;
+                                object fnObj;
+                                if (tcDict.TryGetValue("function", out fnObj))
+                                {
+                                    Dictionary<string, object> fn = fnObj as Dictionary<string, object>;
+                                    if (fn != null)
+                                    {
+                                        string fnName = GetStr(fn, "name");
+                                        if (!String.IsNullOrEmpty(fnName)) builder.Name += fnName;
+                                        if (fn.ContainsKey("arguments") && fn["arguments"] != null)
+                                            builder.Args.Append(Convert.ToString(fn["arguments"]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!sawToolCalls && delta.ContainsKey("content") && delta["content"] != null)
+                    {
+                        string contentDelta = Convert.ToString(delta["content"]);
+                        if (!String.IsNullOrEmpty(contentDelta))
+                        {
+                            fullRaw.Append(contentDelta);
+                            splitter.AppendDelta(contentDelta, emitSentence);
+                        }
+                    }
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (NotSupportedException)
+            {
+                return false;
+            }
+
+            if (!ok || !sawAnyChunk) return false;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (sawToolCalls && tcMap.Count > 0)
+            {
+                int seq = 0;
+                foreach (KeyValuePair<int, StreamToolCallBuilder> kv in tcMap)
+                {
+                    seq++;
+                    StreamToolCallBuilder b = kv.Value;
+                    if (String.IsNullOrWhiteSpace(b.Name)) continue;
+                    string id = String.IsNullOrEmpty(b.Id) ? ("call_" + seq) : b.Id;
+                    string argsJson = b.Args.Length > 0 ? b.Args.ToString() : "{}";
+                    Dictionary<string, object> argsDict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        Dictionary<string, object> parsed = serializer.Deserialize<Dictionary<string, object>>(argsJson);
+                        if (parsed != null) argsDict = new Dictionary<string, object>(parsed, StringComparer.OrdinalIgnoreCase);
+                    }
+                    catch { }
+
+                    toolCalls.Add(new LlmToolCall
+                    {
+                        Id = id,
+                        Name = b.Name,
+                        ArgumentsJson = argsJson,
+                        Arguments = argsDict
+                    });
+                    rawToolCalls.Add(new Dictionary<string, object>
+                    {
+                        { "id", id },
+                        { "type", "function" },
+                        {
+                            "function",
+                            new Dictionary<string, object>
+                            {
+                                { "name", b.Name },
+                                { "arguments", argsJson }
+                            }
+                        }
+                    });
+                }
+                finalReply = fullRaw.ToString();
+                return true;
+            }
+
+            splitter.Flush(emitSentence);
+            string sanitized = SanitizeSpokenReply(fullRaw.ToString());
+            string parsedEmo;
+            finalReply = DynamicToneResolver.ExtractEmotionTag(sanitized, out parsedEmo);
+            finalEmotion = !String.IsNullOrEmpty(parsedEmo) ? parsedEmo : splitter.DetectedEmotion;
+            return true;
         }
 
         public static string SanitizeSpokenReply(string raw)
@@ -477,13 +984,19 @@ namespace DesktopAssistant
 
         private static string DefaultPostJson(string url, string apiKey, string jsonBody, int timeoutMs)
         {
+            return DefaultPostJsonCancellable(url, apiKey, jsonBody, timeoutMs, CancellationToken.None);
+        }
+
+        private static string DefaultPostJsonCancellable(string url, string apiKey, string jsonBody, int timeoutMs, CancellationToken cancellationToken)
+        {
             using (HttpClient client = new HttpClient())
             {
                 client.Timeout = TimeSpan.FromMilliseconds(timeoutMs);
                 client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
                 using (StringContent content = new StringContent(jsonBody, Encoding.UTF8, "application/json"))
                 {
-                    HttpResponseMessage resp = client.PostAsync(url, content).GetAwaiter().GetResult();
+                    HttpResponseMessage resp = client.PostAsync(url, content, cancellationToken).GetAwaiter().GetResult();
+                    cancellationToken.ThrowIfCancellationRequested();
                     string respBody = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                     if (!resp.IsSuccessStatusCode)
                     {
@@ -491,6 +1004,79 @@ namespace DesktopAssistant
                             String.Format("模型请求失败 HTTP {0}", (int)resp.StatusCode));
                     }
                     return respBody;
+                }
+            }
+        }
+
+        private static bool DefaultPostJsonStream(
+            string url,
+            string apiKey,
+            string jsonBody,
+            int timeoutMs,
+            CancellationToken cancellationToken,
+            Action<string> onLine)
+        {
+            using (HttpClient client = new HttpClient())
+            {
+                client.Timeout = TimeSpan.FromMilliseconds(timeoutMs);
+                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url))
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                    req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                    req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+
+                    using (HttpResponseMessage resp = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).GetAwaiter().GetResult())
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            // 若远端不支持 stream 参数（常见 HTTP 400/422），返回 false 交由上层平滑回退非流式
+                            int status = (int)resp.StatusCode;
+                            if (status == 400 || status == 404 || status == 405 || status == 422 || status == 501)
+                                return false;
+                            throw new InvalidOperationException(String.Format("模型流式请求失败 HTTP {0}", status));
+                        }
+
+                        string mediaType = resp.Content.Headers.ContentType != null
+                            ? (resp.Content.Headers.ContentType.MediaType ?? "")
+                            : "";
+                        if (mediaType.IndexOf("event-stream", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            // 远端返回普通 JSON 而非 SSE，平滑回退非流式
+                            return false;
+                        }
+
+                        using (Stream stream = resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                        using (CancellationTokenRegistration cancelReg = cancellationToken.Register(delegate
+                        {
+                            try { stream.Dispose(); } catch { }
+                        }))
+                        using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                        {
+                            string line;
+                            while (!cancellationToken.IsCancellationRequested)
+                            {
+                                try
+                                {
+                                    line = reader.ReadLine();
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    break;
+                                }
+                                catch (IOException)
+                                {
+                                    if (cancellationToken.IsCancellationRequested)
+                                        cancellationToken.ThrowIfCancellationRequested();
+                                    throw;
+                                }
+                                if (line == null) break;
+                                if (onLine != null) onLine(line);
+                            }
+                            cancellationToken.ThrowIfCancellationRequested();
+                        }
+                        return true;
+                    }
                 }
             }
         }

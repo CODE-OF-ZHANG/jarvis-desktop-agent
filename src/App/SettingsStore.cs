@@ -16,6 +16,7 @@ namespace DesktopAssistant
         public bool ReadPrivateAloud { get; set; }
         public bool AllowPrivateCloudSpeech { get; set; }
         public string Hotkey { get; set; }
+        public string StopHotkey { get; set; }
         public string PythonPath { get; set; }
         public string MiniMaxApiBase { get; set; }
         public string TtsModel { get; set; }
@@ -63,6 +64,7 @@ namespace DesktopAssistant
             TextHotkey = "Ctrl+Alt+Space";
             BriefingTime = "";
             Hotkey = "Ctrl+Alt+J";
+            StopHotkey = "Ctrl+Alt+X";
             PythonPath = AssistantPaths.DetectDefaultPythonPath();
             MiniMaxApiBase = "https://api.minimax.cn/v1";
             TtsModel = "speech-2.8-hd";
@@ -379,6 +381,7 @@ namespace DesktopAssistant
 
             if (String.IsNullOrWhiteSpace(s.TextHotkey)) s.TextHotkey = defaults.TextHotkey;
             if (String.IsNullOrWhiteSpace(s.Hotkey)) s.Hotkey = defaults.Hotkey;
+            if (String.IsNullOrWhiteSpace(s.StopHotkey)) s.StopHotkey = defaults.StopHotkey;
             if (String.IsNullOrWhiteSpace(s.PythonPath)) s.PythonPath = defaults.PythonPath;
             if (String.IsNullOrWhiteSpace(s.MiniMaxApiBase)) s.MiniMaxApiBase = defaults.MiniMaxApiBase;
             s.MiniMaxApiBase = s.MiniMaxApiBase.Trim().TrimEnd('/');

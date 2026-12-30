@@ -69,6 +69,68 @@ DISMISS_WORDS = [
     "算了",
 ]
 
+INTERRUPT_LEADING_FILLERS = [
+    "好了",
+    "行了",
+    "先",
+    "请",
+    "麻烦",
+    "给我",
+    "帮我",
+]
+
+STOP_SPEECH_PHRASES = set(
+    [
+        "不用说了",
+        "别说了",
+        "不要说了",
+        "不用再说了",
+        "别再说了",
+        "不用念了",
+        "别念了",
+        "不要念了",
+        "不用读了",
+        "别读了",
+        "停止播报",
+        "停播",
+        "停止朗读",
+        "停止说话",
+        "停嘴",
+        "闭嘴",
+        "够了",
+        "好了够了",
+        "安静",
+        "安静点",
+        "闭嘴吧",
+        "别说了吧",
+        "不用说了吧",
+    ]
+)
+
+CANCEL_TASK_PHRASES = set(
+    [
+        "取消任务",
+        "停止任务",
+        "终止任务",
+        "中断任务",
+        "取消操作",
+        "停止操作",
+        "停止执行",
+        "取消执行",
+        "停止组合",
+        "别做了",
+        "不要做了",
+        "不用做了",
+        "取消吧",
+        "算了取消",
+        "算了取消吧",
+        "停止",
+        "取消",
+        "停下",
+        "停下来",
+    ]
+)
+
 PUNCT_RE = re.compile(r"[\s,，。\.!！\?？、;；:：\"'“”‘’\-—~·]+")
 
 
@@ -134,6 +196,59 @@ def is_dismiss_phrase(text):
         return False
     for d in DISMISS_WORDS:
         if norm == normalize_text(d):
+            return True
+    return False
+
+
+def classify_interrupt_phrase(text, wake_words=None):
+    """
+    严格识别播放中的停止口令：区分 stop_speech（「不用说了」）与 cancel_task（「取消任务」）。
+    返回 (action: str, had_wake_prefix: bool)；普通指令与播报回声片段一律返回 ("", False)。
+    """
+    if not text or not text.strip():
+        return "", False
+
+    candidate = text.strip()
+    triggered, _, cmd = match_wake_phrase(candidate, wake_words)
+    had_wake = False
+    if triggered:
+        had_wake = True
+        candidate = cmd
+
+    norm = normalize_text(candidate)
+    if not norm:
+        return "", had_wake
+
+    if norm in STOP_SPEECH_PHRASES:
+        return "stop_speech", had_wake
+    if norm in CANCEL_TASK_PHRASES:
+        return "cancel_task", had_wake
+
+    for filler in INTERRUPT_LEADING_FILLERS:
+        if len(norm) > len(filler) and norm.startswith(filler):
+            rest = norm[len(filler) :]
+            if rest in STOP_SPEECH_PHRASES:
+                return "stop_speech", had_wake
+            if rest in CANCEL_TASK_PHRASES:
+                return "cancel_task", had_wake
+
+    return "", had_wake
+
+
+def is_likely_playback_echo(text, echo_hints, had_wake_prefix=False):
+    """若无显式唤醒词前缀且识别文本与当前正播报的非私密文本高度重合，则按回声抑制。"""
+    if had_wake_prefix or not echo_hints:
+        return False
+    norm = normalize_text(text)
+    if not norm:
+        return False
+    for hint in echo_hints:
+        nh = normalize_text(hint)
+        if not nh:
+            continue
+        if norm == nh:
+            return True
+        if len(norm) >= 4 and norm in nh and len(nh) - len(norm) <= 4:
             return True
     return False
 
@@ -363,6 +478,10 @@ class ListenerRuntime(object):
         self.holding = False
         self.resume_after = 0.0
         self.followup_until = 0.0
+        self.barge_in_active = False
+        self.barge_in_generation = 0
+        self.barge_in_echo_hints = []
+        self.barge_in_min_rms = 0.015
         self.ptt_active = False
         self.ptt_chunks = []
 
@@ -455,21 +574,55 @@ class ListenerRuntime(object):
             except queue.Empty:
                 break
 
+    def _drain_audio_queue(self):
+        while not self.audio_queue.empty():
+            try:
+                self.audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
     def _decision_event(self, generation, text, latency_ms):
         if generation != self.decision_generation or time.monotonic() >= self.decision_until:
             return None
         return dict(text=text, source="decision", generation=generation, latency_ms=latency_ms)
 
+    def _process_barge_in_segment(self, generation, text, latency_ms, seg_rms=None):
+        """
+        播放期间的专用打断识别：仅放行明确停止口令，绝不恢复普通指令识别；
+        校验 generation、能量门槛与回声提示，命中后单次触发并进入回声屏蔽期。
+        """
+        if not self.barge_in_active or generation != self.barge_in_generation:
+            return None
+        if seg_rms is not None and seg_rms < self.barge_in_min_rms:
+            return None
+        action, had_wake = classify_interrupt_phrase(text, self.wake_words)
+        if not action:
+            return None
+        if is_likely_playback_echo(text, self.barge_in_echo_hints, had_wake):
+            return None
+
+        self.barge_in_active = False
+        self.barge_in_echo_hints = []
+        self.resume_after = time.monotonic() + self.resume_delay_sec
+        self._drain_audio_queue()
+        return dict(
+            action=action,
+            text=text,
+            generation=generation,
+            latency_ms=latency_ms,
+        )
+
     def _handle_command(self, raw_cmd, sd_mod, recognizer, vad, np_mod):
         cmd_name = raw_cmd.lstrip("\ufeff").strip()
         cmd_arg = ""
         generation = 0
+        cmd_obj = None
         if cmd_name.startswith("{"):
             try:
-                obj = json.loads(cmd_name)
-                cmd_name = str(obj.get("cmd", "")).strip().lower()
-                cmd_arg = str(obj.get("remaining_ms", obj.get("arg", ""))).strip()
-                generation = obj.get("generation", 0)
+                cmd_obj = json.loads(cmd_name)
+                cmd_name = str(cmd_obj.get("cmd", "")).strip().lower()
+                cmd_arg = str(cmd_obj.get("remaining_ms", cmd_obj.get("arg", ""))).strip()
+                generation = int(cmd_obj.get("generation", 0) or 0)
             except Exception:
                 return
         else:
@@ -478,27 +631,69 @@ class ListenerRuntime(object):
             cmd_arg = parts[1].strip() if len(parts) > 1 else ""
 
         if cmd_name == "quit":
+            self.barge_in_active = False
             self.stop_event.set()
+            return
+
+        if cmd_name == "barge_in":
+            active = False
+            echo_text = ""
+            if cmd_obj is not None:
+                active = bool(cmd_obj.get("active", False))
+                echo_text = str(cmd_obj.get("echo_text", "") or "").strip()
+            else:
+                active = cmd_arg in ("1", "on", "true")
+
+            if active:
+                # 严守关麦/快捷键红线：仅在 voice 模式且麦克风已开启时才启用播报打断监听，绝不主动开麦
+                if self.mode == "voice" and self.sd_stream is not None:
+                    self.holding = False
+                    self.followup_until = 0.0
+                    self.decision_until = 0.0
+                    self.decision_generation = 0
+                    self.barge_in_active = True
+                    self.barge_in_generation = generation if generation > 0 else (self.barge_in_generation + 1)
+                    self.barge_in_echo_hints = [echo_text] if echo_text else []
+                    reset_vad(vad)
+                    self._drain_audio_queue()
+                    emit("state", state="barge_in")
+            else:
+                if generation == 0 or generation == self.barge_in_generation:
+                    self.barge_in_active = False
+                    self.barge_in_echo_hints = []
+                    self.resume_after = time.monotonic() + self.resume_delay_sec
+                    reset_vad(vad)
+                    self._drain_audio_queue()
+                    emit("state", state="listening" if (self.mode == "voice" and self.sd_stream is not None) else "idle")
+            return
+
+        if cmd_name == "barge_in_hint":
+            if self.barge_in_active and (generation == 0 or generation == self.barge_in_generation):
+                echo_text = str((cmd_obj or {}).get("echo_text", "") or "").strip()
+                if echo_text:
+                    self.barge_in_echo_hints.append(echo_text)
+                    if len(self.barge_in_echo_hints) > 4:
+                        self.barge_in_echo_hints = self.barge_in_echo_hints[-4:]
             return
 
         if cmd_name == "listen_decision":
             # 只续听现有语音模式，丢弃播报期间累积的音频，不因识别到声音延长截止时间。
             if self.mode == "voice" and cmd_arg.isdecimal() and len(cmd_arg) <= 5:
                 remaining = min(15000, int(cmd_arg))
+                self.barge_in_active = False
+                self.barge_in_echo_hints = []
                 self.followup_until = 0.0
                 self.decision_generation = generation if remaining else 0
                 self.decision_until = time.monotonic() + remaining / 1000.0 if remaining else 0.0
                 # reset 还会清除跨段的 VAD 内部状态，不把上一轮残留语音带进新确认。
                 reset_vad(vad)
-                while not self.audio_queue.empty():
-                    try:
-                        self.audio_queue.get_nowait()
-                    except queue.Empty:
-                        break
+                self._drain_audio_queue()
             return
 
         if cmd_name == "hold":
             self.holding = True
+            self.barge_in_active = False
+            self.barge_in_echo_hints = []
             self.resume_after = 0.0
             reset_vad(vad)
             emit("state", state="holding")
@@ -506,6 +701,8 @@ class ListenerRuntime(object):
 
         if cmd_name == "resume":
             self.holding = False
+            self.barge_in_active = False
+            self.barge_in_echo_hints = []
             self.resume_after = time.monotonic() + self.resume_delay_sec
             reset_vad(vad)
             emit("state", state="listening" if self.mode == "voice" else "idle")
@@ -513,7 +710,7 @@ class ListenerRuntime(object):
 
         if cmd_name == "followup":
             # 6–12 秒免唤醒续听窗口：仅在 voice 模式且麦克风已开启时生效，保留 resume_after 回声屏蔽
-            if self.mode == "voice" and self.sd_stream is not None and not self.holding:
+            if self.mode == "voice" and self.sd_stream is not None and not self.holding and not self.barge_in_active:
                 try:
                     ms = int(cmd_arg) if cmd_arg.isdecimal() else 8000
                 except Exception:
@@ -526,11 +723,7 @@ class ListenerRuntime(object):
                     base_ts = max(time.monotonic(), self.resume_after)
                     self.followup_until = base_ts + ms / 1000.0
                     reset_vad(vad)
-                    while not self.audio_queue.empty():
-                        try:
-                            self.audio_queue.get_nowait()
-                        except queue.Empty:
-                            break
+                    self._drain_audio_queue()
                     emit("state", state="followup")
             return
 
@@ -540,6 +733,8 @@ class ListenerRuntime(object):
                 self.mode = new_mode
                 self.decision_until = 0.0
                 self.decision_generation = 0
+                self.barge_in_active = False
+                self.barge_in_echo_hints = []
                 self.ptt_active = False
                 self.ptt_chunks = []
                 self.followup_until = 0.0
@@ -685,12 +880,23 @@ class ListenerRuntime(object):
                     vad.pop()
                     decision = self.decision_until
                     generation = self.decision_generation
+                    barge_in = self.barge_in_active
+                    barge_gen = self.barge_in_generation
                     t0 = time.perf_counter()
                     text = decode_samples(recognizer, np_mod, seg_samples, 16000)
                     latency_ms = int((time.perf_counter() - t0) * 1000)
                     if not text:
                         continue
                     self.segments_count += 1
+
+                    if barge_in:
+                        seg_rms = float(np_mod.sqrt(np_mod.mean(seg_samples * seg_samples))) if seg_samples.size > 0 else 0.0
+                        interrupt_ev = self._process_barge_in_segment(barge_gen, text, latency_ms, seg_rms)
+                        if interrupt_ev is not None:
+                            reset_vad(vad)
+                            emit("interrupt", **interrupt_ev)
+                            emit("state", state="listening" if (self.mode == "voice" and self.sd_stream is not None) else "idle")
+                        continue
 
                     if decision:
                         event = self._decision_event(generation, text, latency_ms)
@@ -911,11 +1117,59 @@ def run_unit_tests():
         rt_mic._handle_command("followup 8000", flaky_sd, None, vad_stub, None)
         assert rt_mic.followup_until == 0.0
         assert not any(e["type"] == "state" and e.get("state") == "followup" for e in captured_events)
+
+        # 10. 播放打断（barge_in）专项校验：只放行停止口令、抑制回声、绝不恢复普通指令、关麦/快捷键不开麦
+        assert classify_interrupt_phrase("不用说了")[0] == "stop_speech"
+        assert classify_interrupt_phrase("嘿，贾维斯，别说了！")[0] == "stop_speech"
+        assert classify_interrupt_phrase("取消任务")[0] == "cancel_task"
+        assert classify_interrupt_phrase("贾维斯，停止操作")[0] == "cancel_task"
+        assert classify_interrupt_phrase("取消静音")[0] == ""
+        assert classify_interrupt_phrase("已取消")[0] == ""
+        assert classify_interrupt_phrase("打开微信")[0] == ""
+        assert classify_interrupt_phrase("确认发送")[0] == ""
+        assert classify_interrupt_phrase("如需取消请说取消任务")[0] == ""
+
+        # 10a. hotkey 模式（麦克风已关）收到 barge_in 绝不主动开麦
+        captured_events.clear()
+        rt_mic._handle_command('{"cmd":"barge_in","active":true,"generation":3,"echo_text":"正在播报"}', flaky_sd, None, vad_stub, None)
+        assert rt_mic.sd_stream is None and not rt_mic.barge_in_active
+        assert not any(e["type"] == "state" and e.get("state") == "barge_in" for e in captured_events)
+
+        # 10b. voice 模式开启 barge_in：清空残留音频、忽略普通指令与弱回声、抑制与播报重合的回声
+        captured_events.clear()
+        rt_mic._handle_command("mode voice", flaky_sd, None, vad_stub, None)
+        rt_mic.audio_queue.put("pre_playback_chunk")
+        rt_mic._handle_command('{"cmd":"barge_in","active":true,"generation":11,"echo_text":"不用说了"}', flaky_sd, None, vad_stub, None)
+        assert rt_mic.barge_in_active and rt_mic.barge_in_generation == 11 and rt_mic.audio_queue.empty()
+        assert any(e["type"] == "state" and e.get("state") == "barge_in" for e in captured_events)
+        assert rt_mic._process_barge_in_segment(11, "打开微信", 20, 0.08) is None
+        assert rt_mic._process_barge_in_segment(11, "嘿贾维斯打开微信", 20, 0.08) is None
+        assert rt_mic._process_barge_in_segment(11, "确认发送", 20, 0.08) is None
+        assert rt_mic._process_barge_in_segment(11, "不用说了", 20, 0.005) is None, "低能量回声应被抑制"
+        assert rt_mic._process_barge_in_segment(11, "不用说了", 20, 0.08) is None, "与当前播报文本完全重合的回声应被抑制"
+        # 带明确唤醒词前缀或非回声播报时，真实停止口令应触发一次并自动退出 barge_in
+        ev_stop = rt_mic._process_barge_in_segment(11, "贾维斯不用说了", 25, 0.08)
+        assert ev_stop is not None and ev_stop["action"] == "stop_speech" and ev_stop["generation"] == 11
+        assert not rt_mic.barge_in_active and rt_mic.resume_after > time.monotonic()
+        # 单轮已消费后不可重复触发
+        assert rt_mic._process_barge_in_segment(11, "不用说了", 15, 0.08) is None
+
+        # 10c. 正常播报长句时，直接说「取消任务」触发 cancel_task；结束后保留回声屏蔽期
+        rt_mic._handle_command('{"cmd":"barge_in","active":true,"generation":12,"echo_text":"今天杭州天气晴朗适合出门"}', flaky_sd, None, vad_stub, None)
+        assert rt_mic._process_barge_in_segment(11, "取消任务", 15, 0.08) is None, "旧 generation 必须被拒绝"
+        ev_cancel = rt_mic._process_barge_in_segment(12, "取消任务", 30, 0.08)
+        assert ev_cancel is not None and ev_cancel["action"] == "cancel_task" and ev_cancel["generation"] == 12
+
+        rt_mic._handle_command('{"cmd":"barge_in","active":true,"generation":13,"echo_text":"测试尾段回声"}', flaky_sd, None, vad_stub, None)
+        rt_mic.audio_queue.put("tail_echo_chunk")
+        rt_mic._handle_command('{"cmd":"barge_in","active":false,"generation":13}', flaky_sd, None, vad_stub, None)
+        assert not rt_mic.barge_in_active and rt_mic.audio_queue.empty() and rt_mic.resume_after > time.monotonic()
+
         rt_mic._close_mic()
     finally:
         globals()["emit"] = orig_emit
 
-    emit("unit_test_ok", passed=27)
+    emit("unit_test_ok", passed=43)
     return 0
 
 
