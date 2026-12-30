@@ -348,11 +348,27 @@ namespace DesktopAssistant
                 Check(offSearch.Channel == RouteChannel.OfflineFallback && transport.SearchCalls == 0 && offSearch.ReplyText.Contains("离线模式"),
                     "离线模式必须 0 请求：" + offSearch.ReplyText);
 
-                // 4. 敏感查询：拒绝发往公网搜索引擎
-                RouteResult sensSearch = router.Route("上网查一下 api_key=sk-1234567890abcdef", true, false);
-                Check(sensSearch.Channel == RouteChannel.SecurityBlocked && transport.SearchCalls == 0,
-                    "含密钥查询必须拒绝发往公网：" + sensSearch.ReplyText);
-                Check(!sensSearch.CardTitle.Contains("api_key"), "已拦截的检索词不能出现在浮卡标题");
+                // 4. 敏感查询：拒绝发往公网搜索引擎，且不得在任何返回字段或进度中显示原词
+                List<string> sensProgress = new List<string>();
+                RouteResult sensSearch = router.Route("上网查一下 api_key=sk-1234567890abcdef", true, false, delegate (string st, string detail)
+                {
+                    sensProgress.Add(st + "|" + detail);
+                });
+                Check(sensSearch.Channel == RouteChannel.SecurityBlocked && transport.SearchCalls == 0 && sensProgress.Count == 0,
+                    "含密钥查询必须零搜索且零进度外泄：" + sensSearch.ReplyText);
+                Check(!sensSearch.CardTitle.Contains("api_key") && !sensSearch.CardTitle.Contains("sk-1234567890abcdef") &&
+                      !sensSearch.ReplyText.Contains("sk-1234567890abcdef") && !sensSearch.SpokenText.Contains("sk-1234567890abcdef"),
+                    "已拦截的敏感检索词不能出现在标题、正文或口播中");
+
+                WebSearchService directSensSvc = new WebSearchService(transport, mockBrain);
+                WebSearchOutcome directSens = directSensSvc.SearchAndSynthesize(
+                    "测试密钥 sk-test-secret-998877", cfg, "sk-mock-web", true, false, fakeNow,
+                    delegate (string st, string detail) { sensProgress.Add(st + "|" + detail); });
+                Check(directSens.SensitiveBlocked && !directSens.Success && transport.SearchCalls == 0 && sensProgress.Count == 0 &&
+                      !directSens.Query.Contains("sk-test-secret-998877") &&
+                      !directSens.ReplyText.Contains("sk-test-secret-998877") &&
+                      !directSens.SpokenSummary.Contains("sk-test-secret-998877"),
+                    "直调搜索服务遇到测试密钥时必须零搜索且不回显原词");
 
                 // 5. 空结果与断网异常
                 transport.Results.Clear();
@@ -423,21 +439,279 @@ namespace DesktopAssistant
                 Check(synth.IntentName == "web.search" && !synth.PrivateReply && launchedApps == 0 && island.Calls.Count == 0,
                     "网页夹带操作指令绝不能触发任何本地应用或桌面动作，且联网搜索应允许口语播报");
                 Check(searchStages.Count >= 4 && searchStages[0].Contains("检索中") &&
-                      searchStages.Any(s => s.Contains("核验原文")) && searchStages.Any(s => s.Contains("提炼总结")),
-                    "联网搜索必须推送实时过程进度：" + String.Join(" ; ", searchStages.ToArray()));
-                Check(!String.IsNullOrWhiteSpace(synth.SpokenText) && !synth.SpokenText.Contains("https://") &&
-                      !synth.SpokenText.Contains("【") && synth.SpokenText.Contains("卡片"),
-                    "联网搜索口语总结必须与展示卡分离，绝不照念网址或标签：" + synth.SpokenText);
+                      searchStages.Any(s => s.Contains("核验原文")) &&
+                      searchStages.Any(s => s.Contains("已读正文")) &&
+                      searchStages.Any(s => s.Contains("仅有摘要")) &&
+                      searchStages.Any(s => s.Contains("提炼总结")),
+                    "联网搜索必须推送实时过程进度并区分逐页状态：" + String.Join(" ; ", searchStages.ToArray()));
+                int synthSentenceCount = WebSearchService.SplitSpeechSentences(synth.SpokenText).Count;
+                Check(!String.IsNullOrWhiteSpace(synth.SpokenText) &&
+                      synthSentenceCount >= 2 && synthSentenceCount <= 3 &&
+                      !synth.SpokenText.Contains("https://") &&
+                      !synth.SpokenText.Contains("【") &&
+                      !synth.SpokenText.Contains("[") &&
+                      !synth.SpokenText.Contains("卡片"),
+                    "联网搜索最终口播应为 2–3 句自然总结，绝不照念网址、编号、标签或固定追加「卡片」：" + synth.SpokenText);
                 Check(llmPayloads.Count == 1 && !llmPayloads[0].Contains("\"tools\"") && !llmPayloads[0].Contains("cmd.exe"),
                     "网页整理请求必须零工具且提前中和注入指令");
                 Check(synth.ReplyText.Contains("https://news.example.org/post-1") &&
                       synth.ReplyText.Contains("https://official.example.com/notice-2") &&
                       !synth.ReplyText.Contains("127.0.0.1"),
                     "结果必须附带核验过的公开原文链接且过滤内网地址：" + synth.ReplyText);
-                Check(synth.ReplyText.Contains("2024-03-10") && synth.ReplyText.Contains("【时效提示】") &&
+                Check(synth.ReplyText.Contains("[已读正文]") && synth.ReplyText.Contains("[仅有摘要]") &&
+                      synth.ReplyText.Contains("2024-03-10") && synth.ReplyText.Contains("【时效提示】") &&
                       synth.ReplyText.Contains("【来源分歧】") && synth.ReplyText.Contains("【安全过滤】") &&
                       synth.ReplyText.Contains("【抓取提示】"),
-                    "结果必须标注日期、过期提示、来源分歧、安全过滤与无法打开来源提示：" + synth.ReplyText);
+                    "结果必须标注来源状态、日期、过期提示、来源分歧、安全过滤与抓取提示：" + synth.ReplyText);
+
+                // 6b. DetectSimpleDisagreement 误判修正：双否定不判分歧，多维一致不判分歧，真实冲突准确识别
+                Check(!WebSearchService.DetectSimpleDisagreement(new List<WebSearchResultItem>
+                {
+                    new WebSearchResultItem { Title = "评测一", Snippet = "X1 耳机不支持蓝牙，仅支持有线连接。" },
+                    new WebSearchResultItem { Title = "评测二", Snippet = "实测确认 X1 耳机同样不支持蓝牙。" }
+                }), "两篇都写「不支持蓝牙」绝不能因正面正则命中「支持」而误判为分歧");
+
+                Check(!WebSearchService.DetectSimpleDisagreement(new List<WebSearchResultItem>
+                {
+                    new WebSearchResultItem { Title = "公告一", Snippet = "产品尚未发布，未通过认证，价格未上涨。" },
+                    new WebSearchResultItem { Title = "公告二", Snippet = "官方否认已发布传闻，暂未通过认证，价格未上涨。" }
+                }), "两篇均为一致否定时不得误判为分歧");
+
+                Check(!WebSearchService.DetectSimpleDisagreement(new List<WebSearchResultItem>
+                {
+                    new WebSearchResultItem { Title = "规格一", Snippet = "版本 2.0，售价 2999 元，支持蓝牙 5.3，不支持 NFC。" },
+                    new WebSearchResultItem { Title = "规格二", Snippet = "版本 2.0，售价 2999 元，支持蓝牙 5.3，暂不支持 NFC。" }
+                }), "两篇多维度数值与复合支持项完全一致时不得误判为分歧");
+
+                Check(WebSearchService.DetectSimpleDisagreement(new List<WebSearchResultItem>
+                {
+                    new WebSearchResultItem { Title = "评测一", Snippet = "X1 耳机支持蓝牙 5.3 连接。" },
+                    new WebSearchResultItem { Title = "评测二", Snippet = "X1 耳机不支持蓝牙连接。" }
+                }), "同一型号一篇支持蓝牙、一篇不支持蓝牙必须识别为真实分歧");
+
+                Check(WebSearchService.DetectSimpleDisagreement(new List<WebSearchResultItem>
+                {
+                    new WebSearchResultItem { Title = "对比一", Snippet = "该机型支持蓝牙 5.3，不支持 NFC。" },
+                    new WebSearchResultItem { Title = "对比二", Snippet = "该机型不支持蓝牙，支持 NFC。" }
+                }), "同一对象在一个来源支持、另一来源不支持时必须识别为分歧");
+
+                Check(WebSearchService.DetectSimpleDisagreement(new List<WebSearchResultItem>
+                {
+                    new WebSearchResultItem { Title = "报道一", Snippet = "标准版售价 2999元。" },
+                    new WebSearchResultItem { Title = "官方辟谣", Snippet = "网传售价 2999元不实，实际售价 3999元。" }
+                }), "剔除被辟谣的反方报价后跨来源价格冲突必须识别为分歧");
+
+                // 6c. A04 两源一致 + 要点与来源编号映射 + 2–3 句口播长度上限（含时效提醒计入总句数）
+                FakeWebTransport consistentTransport = new FakeWebTransport
+                {
+                    Results = new List<WebSearchResultItem>
+                    {
+                        new WebSearchResultItem
+                        {
+                            Title = "音频站评测",
+                            Url = "https://audio.example.org/x1",
+                            Snippet = "X1 耳机不支持蓝牙。",
+                            PublishedDate = "2026-12-20"
+                        },
+                        new WebSearchResultItem
+                        {
+                            Title = "官网参数页",
+                            Url = "https://vendor.example.com/x1-spec",
+                            Snippet = "X1 耳机不支持蓝牙，仅提供 3.5mm 有线接口。",
+                            PublishedDate = "2026-12-22"
+                        }
+                    }
+                };
+                consistentTransport.Pages["https://audio.example.org/x1"] = new WebPageFetchResult
+                {
+                    Success = true,
+                    Url = "https://audio.example.org/x1",
+                    PublishedDate = "2026-12-20",
+                    Excerpt = "实测 X1 耳机不支持蓝牙，需要插线使用，重量约 210 克。"
+                };
+                consistentTransport.Pages["https://vendor.example.com/x1-spec"] = new WebPageFetchResult
+                {
+                    Success = true,
+                    Url = "https://vendor.example.com/x1-spec",
+                    PublishedDate = "2026-12-22",
+                    Excerpt = "官方规格确认 X1 耳机不支持蓝牙，仅保留 3.5mm 有线连接，附带编织线材。"
+                };
+
+                BrainService verboseBrain = new BrainService(delegate (string url, string key, string body, int timeout)
+                {
+                    return "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"口语总结：这款 X1 耳机明确不支持蓝牙，只能有线使用。官方参数和实测结果完全一致。机身重量约 210 克。配件里还送了编织线。详细原文链接已经放在屏幕卡片上了。\\n事实要点：\\n1. 实测不支持蓝牙，重量约 210 克 [来源1]\\n2. 官方规格确认仅支持 3.5mm 有线连接 [来源2]\"}}]}";
+                });
+                WebSearchService consistentSvc = new WebSearchService(consistentTransport, verboseBrain);
+                WebSearchOutcome consistentOut = consistentSvc.SearchAndSynthesize("X1 耳机支持蓝牙吗", cfg, "sk-mock-web", true, false, fakeNow);
+                int consistentSentenceCount = WebSearchService.SplitSpeechSentences(consistentOut.SpokenSummary).Count;
+                Check(consistentOut.Success && !consistentOut.HasSourceDisagreement && !consistentOut.HasOutdatedWarning &&
+                      consistentOut.FullTextSourceCount == 2 && consistentOut.SnippetOnlySourceCount == 0 && consistentOut.UnreachableSourceCount == 0,
+                    "两源一致且均写不支持蓝牙时不得误判分歧，且应正确统计已读正文数");
+                Check(consistentOut.VerifiedSources.Count == 2 &&
+                      consistentOut.VerifiedSources[0].ReadStatus == WebSourceReadStatus.FullTextRead &&
+                      consistentOut.VerifiedSources[0].ReadStatusLabel == "已读正文" &&
+                      consistentOut.VerifiedSources[1].ReadStatus == WebSourceReadStatus.FullTextRead,
+                    "每条来源必须标注已读正文状态");
+                Check(consistentOut.KeyPoints.Count == 2 &&
+                      consistentOut.KeyPoints[0].Index == 1 && consistentOut.KeyPoints[0].SourceNumbers.SequenceEqual(new[] { 1 }) &&
+                      consistentOut.KeyPoints[1].Index == 2 && consistentOut.KeyPoints[1].SourceNumbers.SequenceEqual(new[] { 2 }),
+                    "要点列表必须准确映射到对应来源编号");
+                Check(consistentSentenceCount >= 2 && consistentSentenceCount <= 3 &&
+                      !consistentOut.SpokenSummary.Contains("卡片") &&
+                      !consistentOut.SpokenSummary.Contains("https://") &&
+                      !consistentOut.SpokenSummary.Contains("["),
+                    "过长口播总结必须裁至 2–3 句并清除卡片套话：" + consistentOut.SpokenSummary);
+
+                // 时效提醒计入总句数（3 句总结 + 过期提醒仍不得超过 3 句）
+                WebSearchOutcome outdatedLongOutcome = new WebSearchOutcome
+                {
+                    Query = "旧标准",
+                    FullTextSourceCount = 2,
+                    HasOutdatedWarning = true
+                };
+                string boundedSpoken = WebSearchService.BuildNaturalSpokenSummary(
+                    outdatedLongOutcome,
+                    "第一句核心结论。第二句补充依据。第三句更多细节。第四句额外说明。");
+                int boundedCount = WebSearchService.SplitSpeechSentences(boundedSpoken).Count;
+                Check(boundedCount >= 2 && boundedCount <= 3 && boundedSpoken.Contains("偏早") && !boundedSpoken.Contains("卡片"),
+                    "时效提醒必须计入总句数且整体控制在 2–3 句：" + boundedSpoken);
+
+                // 6d. A04 仅摘要场景：区分「仅有摘要 / 无法访问」，无正文时不宣称已核验、不朗读首条摘录凑答案、不调模型编结论
+                FakeWebTransport snippetOnlyTransport = new FakeWebTransport
+                {
+                    Results = new List<WebSearchResultItem>
+                    {
+                        new WebSearchResultItem
+                        {
+                            Title = "被拦截站点一",
+                            Url = "https://blocked1.example.org/a",
+                            Snippet = "独家摘录片段XYZ，据称将在下季度更新。",
+                            PublishedDate = "2026-12-10"
+                        },
+                        new WebSearchResultItem
+                        {
+                            Title = "被拦截站点二",
+                            Url = "https://blocked2.example.org/b",
+                            Snippet = "摘要提到可能调整接口方案。",
+                            PublishedDate = "2026-12-12"
+                        },
+                        new WebSearchResultItem
+                        {
+                            Title = "完全死链站点三",
+                            Url = "https://dead3.example.org/c",
+                            Snippet = "",
+                            PublishedDate = ""
+                        }
+                    }
+                };
+                int snippetLlmCalls = 0;
+                BrainService snippetGuardBrain = new BrainService(delegate (string url, string key, string body, int timeout)
+                {
+                    snippetLlmCalls++;
+                    return "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"不应该被调用\"}}]}";
+                });
+                List<string> snippetStages = new List<string>();
+                WebSearchService snippetSvc = new WebSearchService(snippetOnlyTransport, snippetGuardBrain);
+                WebSearchOutcome snippetOut = snippetSvc.SearchAndSynthesize(
+                    "某项目下季度规划", cfg, "sk-mock-web", true, false, fakeNow,
+                    delegate (string st, string detail) { snippetStages.Add(st + "|" + detail); });
+                int snippetSpokenSentences = WebSearchService.SplitSpeechSentences(snippetOut.SpokenSummary).Count;
+                Check(snippetOut.Success && snippetLlmCalls == 0 &&
+                      snippetOut.FullTextSourceCount == 0 && snippetOut.SnippetOnlySourceCount == 2 && snippetOut.UnreachableSourceCount == 3,
+                    "仅摘要场景必须准确统计 0 篇正文、2 条仅摘要、3 条不可达页面，且不交由模型编造结论");
+                Check(snippetOut.VerifiedSources.Count == 3 &&
+                      snippetOut.VerifiedSources[0].ReadStatus == WebSourceReadStatus.SnippetOnly &&
+                      snippetOut.VerifiedSources[0].ReadStatusLabel == "仅有摘要" &&
+                      snippetOut.VerifiedSources[1].ReadStatus == WebSourceReadStatus.SnippetOnly &&
+                      snippetOut.VerifiedSources[2].ReadStatus == WebSourceReadStatus.Unreachable &&
+                      snippetOut.VerifiedSources[2].ReadStatusLabel == "无法访问",
+                    "仅摘要与完全无法访问来源必须精确区分状态");
+                Check(!snippetOut.ReplyText.Contains("已核验") && !snippetOut.ReplyText.Contains("【原文事实摘录】") &&
+                      snippetOut.ReplyText.Contains("未经原文核验") &&
+                      snippetOut.ReplyText.Contains("[仅有摘要]") && snippetOut.ReplyText.Contains("[无法访问]") &&
+                      !snippetStages.Any(s => s.Contains("已核验")),
+                    "无正文时正文卡与进度均不得宣称已核验：" + snippetOut.ReplyText);
+                Check(snippetSpokenSentences >= 2 && snippetSpokenSentences <= 3 &&
+                      !snippetOut.SpokenSummary.Contains("已核验") &&
+                      !snippetOut.SpokenSummary.Contains("独家摘录片段XYZ") &&
+                      !snippetOut.SpokenSummary.Contains("卡片") &&
+                      !snippetOut.SpokenSummary.Contains("https://"),
+                    "仅摘要回退口播必须简短说明局限、不宣称已核验且禁止朗读首条摘录凑答案：" + snippetOut.SpokenSummary);
+
+                // 6e. A04 模型整理失败回退：保留可查阅来源，口播简短说明局限、禁止朗读首条摘录凑答案
+                FakeWebTransport failSynthTransport = new FakeWebTransport
+                {
+                    Results = new List<WebSearchResultItem>
+                    {
+                        new WebSearchResultItem
+                        {
+                            Title = "文档一",
+                            Url = "https://docs1.example.org/guide",
+                            Snippet = "引导摘要",
+                            PublishedDate = "2026-12-25"
+                        },
+                        new WebSearchResultItem
+                        {
+                            Title = "文档二",
+                            Url = "https://docs2.example.org/release",
+                            Snippet = "发布说明",
+                            PublishedDate = "2026-12-26"
+                        }
+                    }
+                };
+                failSynthTransport.Pages["https://docs1.example.org/guide"] = new WebPageFetchResult
+                {
+                    Success = true,
+                    Url = "https://docs1.example.org/guide",
+                    PublishedDate = "2026-12-25",
+                    Excerpt = "正文原文特征串ABC999：新版框架降低了内存占用并保持配置兼容。"
+                };
+                failSynthTransport.Pages["https://docs2.example.org/release"] = new WebPageFetchResult
+                {
+                    Success = true,
+                    Url = "https://docs2.example.org/release",
+                    PublishedDate = "2026-12-26",
+                    Excerpt = "发布说明确认新版框架已稳定提供下载。"
+                };
+                BrainService failingBrain = new BrainService(delegate (string url, string key, string body, int timeout)
+                {
+                    throw new InvalidOperationException("Mock LLM 503");
+                });
+                WebSearchService failSynthSvc = new WebSearchService(failSynthTransport, failingBrain);
+                WebSearchOutcome failSynthOut = failSynthSvc.SearchAndSynthesize("新版框架更新", cfg, "sk-mock-web", true, false, fakeNow);
+                int failSynthSentences = WebSearchService.SplitSpeechSentences(failSynthOut.SpokenSummary).Count;
+                Check(failSynthOut.Success && failSynthOut.SynthesisFailed &&
+                      failSynthOut.FullTextSourceCount == 2 && failSynthOut.KeyPoints.Count == 2 &&
+                      failSynthOut.KeyPoints[0].SourceNumbers.SequenceEqual(new[] { 1 }) &&
+                      failSynthOut.KeyPoints[1].SourceNumbers.SequenceEqual(new[] { 2 }),
+                    "模型总结失败时应标记 SynthesisFailed 并保留来源与要点映射");
+                Check(failSynthOut.ReplyText.Contains("https://docs1.example.org/guide") &&
+                      failSynthOut.ReplyText.Contains("https://docs2.example.org/release") &&
+                      failSynthOut.ReplyText.Contains("【整理提示】"),
+                    "模型总结失败时必须保留可查阅来源链接并给出失败回退说明：" + failSynthOut.ReplyText);
+                Check(failSynthSentences >= 2 && failSynthSentences <= 3 &&
+                      failSynthOut.SpokenSummary.Contains("失败") &&
+                      !failSynthOut.SpokenSummary.Contains("正文原文特征串ABC999") &&
+                      !failSynthOut.SpokenSummary.Contains("卡片") &&
+                      !failSynthOut.SpokenSummary.Contains("https://"),
+                    "模型总结失败回退口播必须简短说明局限且禁止朗读首条摘录凑答案：" + failSynthOut.SpokenSummary);
+
+                // 6f. 全部来源无法访问且无可读摘要：如实报告失败，不念卡片、不宣称已核验
+                FakeWebTransport allDeadTransport = new FakeWebTransport
+                {
+                    Results = new List<WebSearchResultItem>
+                    {
+                        new WebSearchResultItem { Title = "死链一", Url = "https://dead1.example.org/1", Snippet = "" },
+                        new WebSearchResultItem { Title = "死链二", Url = "https://dead2.example.org/2", Snippet = "" }
+                    }
+                };
+                WebSearchService allDeadSvc = new WebSearchService(allDeadTransport, mockBrain);
+                WebSearchOutcome allDeadOut = allDeadSvc.SearchAndSynthesize("不可达主题", cfg, "sk-mock-web", true, false, fakeNow);
+                Check(!allDeadOut.Success && allDeadOut.FullTextSourceCount == 0 &&
+                      allDeadOut.SnippetOnlySourceCount == 0 && allDeadOut.UnreachableSourceCount == 2 &&
+                      allDeadOut.VerifiedSources.All(s => s.ReadStatus == WebSourceReadStatus.Unreachable) &&
+                      !allDeadOut.SpokenSummary.Contains("卡片") && !allDeadOut.SpokenSummary.Contains("已核验"),
+                    "全部来源不可达且无摘要时必须如实失败回退：" + allDeadOut.SpokenSummary);
 
                 // 7. PrivateReply 精确边界校验 + 动态唤醒台词防连续复读
                 Check(!new RouteResult { IntentName = "app.launch" }.PrivateReply &&
