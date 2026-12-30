@@ -5,6 +5,8 @@ Strictly enforces:
 - Rejects Lume, DesktopAssistant, and legacy Desktop* targets;
 - Rejects out-of-bounds coordinates before Mapping.to_global and occluded points via WindowFromPoint;
 - Hard-stops (0 clicks) on VIP/paywall/member/purchase/payment/QR-login/captcha modals;
+- Clears the search box (Ctrl+A, Backspace) before typing the new word and checks the next frame;
+  sends 0 keys while the window, the search box or its focus is unconfirmed;
 - Mouse-move takeover immediately pauses and waits for explicit 'resume' from stdin (never auto-resumes);
 - Double-Esc triggers Freefall KillSwitch + executor.release_all();
 - TaskStore(":memory:") only; API keys read strictly from env vars, never CLI args or logs.
@@ -16,6 +18,7 @@ import argparse
 import asyncio
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 import io
 import json
 import math
@@ -24,7 +27,7 @@ import re
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import freefall
 from PIL import Image, ImageDraw, ImageGrab
@@ -64,6 +67,14 @@ LOGIN_RE = re.compile(
 )
 
 ALLOWED_PRESS_KEYS = frozenset({"return", "escape", "backspace", "delete", "tab", "control+a", "space"})
+
+# 搜索前清空输入框（L1）：核验窗口/搜索框/焦点后才发按键，无响应时限次重试。
+SEARCH_PROBE_ATTEMPTS = 3
+SEARCH_PROBE_RETRY_DELAY = 0.35
+MAX_SEARCH_CHARS = 120
+FOCUS_FOCUSED = "focused"
+FOCUS_BLURRED = "blurred"
+FOCUS_UNKNOWN = "unknown"
 
 
 class RECT(ctypes.Structure):
@@ -162,6 +173,17 @@ def extract_json_object(raw: str) -> dict[str, Any] | None:
                 except Exception:
                     return None
     return None
+
+
+@dataclass
+class SearchBoxProbe:
+    """What one frame says about the music app's search box."""
+
+    answered: bool = False  # the reader gave a usable answer at all
+    found: bool = False  # a search box is visible in the frame
+    focus: str = FOCUS_UNKNOWN  # focused | blurred | unknown
+    content: str = ""  # what the search box currently holds
+    warning: str = "none"  # none | vip_paywall | login_required
 
 
 class Win32WindowIsolator:
@@ -266,14 +288,14 @@ class Win32WindowIsolator:
 class WindowIsolatedMusicRunner:
     """Executes single-step validated actions inside one verified music player window."""
 
-    def __init__(self, *, live: bool, hit_checker=None):
+    def __init__(self, *, live: bool, hit_checker=None, backend=None):
         if freefall.__version__ != "0.3.2":
             raise RuntimeError("unsupported_freefall_version")
         self.live = bool(live)
         self.clock = SessionClock()
         self.kill = KillSwitch()
         self.tasks = TaskStore(":memory:")
-        self.backend = WindowsBackend() if self.live else DryRunBackend()
+        self.backend = backend or (WindowsBackend() if self.live else DryRunBackend())
         self.executor = Executor(self.backend, self.clock, self.kill, live=self.live)
         self.gate = SafetyGate(live=True, confirmations=True, platform="windows")
         self.hit_checker = hit_checker
@@ -395,6 +417,85 @@ class WindowIsolatedMusicRunner:
         self.executed_actions.append(cmd_line)
         return "next", reason or cmd_line
 
+    async def read_search_box(
+        self,
+        probe: Callable[[Frame], Awaitable[SearchBoxProbe]],
+        frame: Frame,
+    ) -> SearchBoxProbe | None:
+        """Read the search box state; a reader that does not answer is retried a bounded number of times."""
+        for attempt in range(SEARCH_PROBE_ATTEMPTS):
+            try:
+                state = await probe(frame)
+            except Exception:
+                state = None
+            if state is not None and state.answered:
+                return state
+            if attempt < SEARCH_PROBE_ATTEMPTS - 1:
+                await asyncio.sleep(SEARCH_PROBE_RETRY_DELAY)
+        return None
+
+    async def perform_search(
+        self,
+        *,
+        frame: Frame,
+        goal: str,
+        query: str,
+        probe: Callable[[Frame], Awaitable[SearchBoxProbe]],
+        capture_next: Callable[[], Awaitable[Frame | None]],
+        window_ok: Callable[[], bool],
+    ) -> tuple[str, str]:
+        """Clear the search box, type the new word, then check the next frame.
+
+        Keys are only sent after the target window, the search box and its focus are
+        confirmed; a word that did not fully replace the old one stops the run.
+        """
+        text = (query or "").strip()
+        if not text or len(text) > MAX_SEARCH_CHARS or "\n" in text or "\r" in text:
+            return "invalid", "搜索词长度或格式无效，未输入任何内容。"
+
+        if not window_ok():
+            return "window_changed", "目标窗口已失焦或位置变化，未发送任何按键。"
+
+        state = await self.read_search_box(probe, frame)
+        if state is None:
+            return "no_response", f"搜索框状态连续 {SEARCH_PROBE_ATTEMPTS} 次无响应，已停止。"
+        if not state.found:
+            return "search_box_missing", "当前窗口内未找到搜索框，未发送任何按键。"
+
+        warn = inspect_warning("", state.warning)
+        if warn is not None:
+            return warn, (
+                "检测到 VIP 付费、会员开通或购买弹窗，已立即硬停止（0 按键），请手动处理。"
+                if warn == "blocked_paywall"
+                else "检测到登录或验证码弹窗，已立即停止（0 按键），请先手动登录后重试。"
+            )
+
+        if state.focus != FOCUS_FOCUSED:
+            return "focus_unclear", "搜索框焦点不明确，未发送任何按键，请先点击搜索框让它获得焦点。"
+
+        steps = (
+            {"action": "press", "key": "control+a", "target_label": "搜索框", "reason": "全选搜索框旧内容"},
+            {"action": "press", "key": "backspace", "target_label": "搜索框", "reason": "删除搜索框旧内容"},
+            {"action": "type", "text": text, "target_label": "搜索框", "reason": "输入新的搜索词"},
+        )
+        for step in steps:
+            if not window_ok():
+                return "window_changed", "目标窗口已失焦或位置变化，已停止后续按键。"
+            status, detail = await self.validate_and_execute_step(step, frame, goal)
+            if status != "next":
+                return status, detail
+
+        next_frame = await capture_next()
+        if next_frame is None:
+            return "window_lost", "目标窗口已失焦、最小化或关闭，无法核对搜索框内容，已停止。"
+        after = await self.read_search_box(probe, next_frame)
+        if after is None:
+            return "no_response", f"输入后连续 {SEARCH_PROBE_ATTEMPTS} 次读不到搜索框内容，已停止。"
+        current = after.content.strip()
+        if current != text:
+            return "input_mismatch", f"搜索框内容与目标词不一致（当前「{current}」），旧内容可能未清干净，已停止。"
+        return "search_verified", f"已清空搜索框并输入「{text}」，下一帧核对一致。"
+
     def close(self) -> None:
         self.kill.trigger("end")
         self.executor.release_all()
@@ -408,8 +509,10 @@ def build_planner_messages(app_name: str, query: str, mood: str, history_lines: 
         "安全红线（违反将立刻中止）：\n"
         "1. 若画面出现任何 VIP 付费弹窗、开通绿钻/黑胶会员、购买数字专辑、扫码登录、验证码，必须立即返回 action=\"blocked\" 且 screen_warning 填 \"vip_paywall\" 或 \"login_required\"，绝不点击购买/支付/登录；\n"
         "2. 所有坐标 x_norm, y_norm 必须在 [5, 995] 内，严禁点击窗口外区域或标题栏关闭按钮；\n"
-        "3. 每轮只输出一个严格 JSON 对象，不要输出任何额外文字或 Markdown：\n"
-        "{\"action\":\"click|double_click|type|press|scroll|wait|done|blocked\","
+        "3. 搜索词一律用 action=\"search\" 提交（text 写搜索词），系统会先清空搜索框旧内容再输入并在下一帧核对；"
+        "若上一轮返回 focus_unclear，先点击搜索框让它获得焦点，下一轮再提交 search；\n"
+        "4. 每轮只输出一个严格 JSON 对象，不要输出任何额外文字或 Markdown：\n"
+        "{\"action\":\"click|double_click|type|search|press|scroll|wait|done|blocked\","
         "\"x_norm\":500,\"y_norm\":500,\"text\":\"\",\"key\":\"return\",\"dy\":-3,"
         "\"target_label\":\"元素说明\",\"screen_warning\":\"none|vip_paywall|login_required|payment_modal\","
         "\"track_hint\":\"拟播放歌名或歌单\",\"reason\":\"简短说明\"}\n"
@@ -436,6 +539,297 @@ async def call_vision_model(
     async for piece in provider.stream(messages, images=[frame], max_tokens=600):
         chunks.append(piece)
     return extract_json_object("".join(chunks))
+
+
+async def probe_search_box_with_model(
+    provider: OpenAICompatibleProvider,
+    frame: Frame,
+    app_name: str,
+) -> SearchBoxProbe:
+    """Ask the vision model what the search box holds and whether it has focus."""
+    system_text = (
+        f"你在看「{app_name}」的窗口截图，只读取状态，不执行任何操作。\n"
+        "只输出严格 JSON，不要输出别的文字："
+        '{"found":true|false,"focus":"focused|blurred|unknown","content":"搜索框里的文字",'
+        '"warning":"none|vip_paywall|login_required"}\n'
+        "found：画面里有搜索输入框（放大镜图标或「搜索」占位提示）填 true，没有填 false。\n"
+        "focus：只有搜索框明显处于激活状态（高亮边框、光标、或框里已有文字）才填 focused；"
+        "明显没被激活填 blurred；看不出就填 unknown，绝不猜。\n"
+        "content：搜索框里的文字原文，空的填空字符串。\n"
+        "warning：画面里有 VIP 付费/购买弹窗填 vip_paywall，有扫码登录或验证码填 login_required，否则填 none。"
+    )
+    messages = [Message("system", system_text), Message("user", "请读取当前窗口的搜索框状态。")]
+    try:
+        chunks: list[str] = []
+        async for piece in provider.stream(messages, images=[frame], max_tokens=200):
+            chunks.append(piece)
+    except Exception:
+        return SearchBoxProbe(answered=False)
+    obj = extract_json_object("".join(chunks))
+    if not obj:
+        return SearchBoxProbe(answered=False)
+    focus = str(obj.get("focus") or "").strip().lower()
+    if focus not in (FOCUS_FOCUSED, FOCUS_BLURRED, FOCUS_UNKNOWN):
+        focus = FOCUS_UNKNOWN
+    return SearchBoxProbe(
+        answered=True,
+        found=bool(obj.get("found")),
+        focus=focus,
+        content=str(obj.get("content") or ""),
+        warning=str(obj.get("warning") or "none").strip().lower() or "none",
+    )
+
+
+class FakeVisionProvider:
+    """Fake vision provider: returns a canned answer (or fails) without any network."""
+
+    def __init__(self, answer: str = "", *, error: bool = False):
+        self.answer = answer
+        self.error = error
+
+    async def stream(self, messages, images=None, max_tokens=0):
+        if self.error:
+            raise RuntimeError("vision backend unavailable")
+        yield self.answer
+
+
+class FakeSearchBoxBackend:
+    """Fake OS input backend: emulates the music app's search box text buffer.
+
+    `ignore_clearing` models a search box that does not react to Ctrl+A/Backspace.
+    """
+
+    name = "fake-search-box"
+
+    def __init__(self, text: str = "", *, ignore_clearing: bool = False):
+        self.text = text
+        self.selected = False
+        self.control_down = False
+        self.ignore_clearing = ignore_clearing
+
+    def post(self, ev) -> None:
+        if ev.kind == "key_down":
+            if ev.key == "control":
+                self.control_down = True
+            elif ev.key == "a" and self.control_down:
+                if not self.ignore_clearing:
+                    self.selected = True
+            elif ev.key == "delete":
+                if not self.ignore_clearing:
+                    self.text = "" if self.selected else self.text[:-1]
+                    self.selected = False
+        elif ev.kind == "key_up":
+            if ev.key == "control":
+                self.control_down = False
+        elif ev.kind == "unicode":
+            if self.selected:
+                self.text = ev.text or ""
+                self.selected = False
+            else:
+                self.text += ev.text or ""
+
+
+async def run_search_flow_self_test() -> None:
+    """L1: clear the search box before typing, with a synthetic window and a fake executor."""
+    goal = "在 QQ 音乐搜索并播放伤感歌曲"
+    img = Image.new("RGB", (1000, 700), (24, 26, 32))
+
+    def make_runner(backend):
+        return WindowIsolatedMusicRunner(live=False, backend=backend)
+
+    def make_frame(runner):
+        return runner.build_frame(annotate_window_grid(img), 120, 80, 1000, 700)
+
+    async def next_frame(frame):
+        return frame
+
+    # 1. 旧词被完整替换
+    backend = FakeSearchBoxBackend(text="旧的搜索词")
+    runner = make_runner(backend)
+    try:
+        frame = make_frame(runner)
+
+        async def probe(_frame):
+            return SearchBoxProbe(answered=True, found=True, focus=FOCUS_FOCUSED, content=backend.text)
+
+        status, detail = await runner.perform_search(
+            frame=frame,
+            goal=goal,
+            query="伤感华语歌单",
+            probe=probe,
+            capture_next=lambda: next_frame(frame),
+            window_ok=lambda: True,
+        )
+        assert status == "search_verified", f"expected search_verified, got {status}: {detail}"
+        assert backend.text == "伤感华语歌单", f"old word not replaced: {backend.text!r}"
+        assert runner.executed_actions == ["press control+a", "press backspace", 'type "伤感华语歌单"'], runner.executed_actions
+    finally:
+        runner.close()
+
+    # 2. 焦点不明确 → 0 按键
+    backend = FakeSearchBoxBackend(text="旧的搜索词")
+    runner = make_runner(backend)
+    try:
+        frame = make_frame(runner)
+
+        async def probe(_frame):
+            return SearchBoxProbe(answered=True, found=True, focus=FOCUS_BLURRED, content=backend.text)
+
+        status, detail = await runner.perform_search(
+            frame=frame,
+            goal=goal,
+            query="伤感华语歌单",
+            probe=probe,
+            capture_next=lambda: next_frame(frame),
+            window_ok=lambda: True,
+        )
+        assert status == "focus_unclear", f"expected focus_unclear, got {status}: {detail}"
+        assert runner.executed_actions == [], f"unclear focus must send 0 keys, got {runner.executed_actions}"
+        assert backend.text == "旧的搜索词", "search box must be untouched"
+    finally:
+        runner.close()
+
+    # 3. 旧词没清干净 → 停止
+    backend = FakeSearchBoxBackend(text="旧的搜索词", ignore_clearing=True)
+    runner = make_runner(backend)
+    try:
+        frame = make_frame(runner)
+
+        async def probe(_frame):
+            return SearchBoxProbe(answered=True, found=True, focus=FOCUS_FOCUSED, content=backend.text)
+
+        status, detail = await runner.perform_search(
+            frame=frame,
+            goal=goal,
+            query="伤感华语歌单",
+            probe=probe,
+            capture_next=lambda: next_frame(frame),
+            window_ok=lambda: True,
+        )
+        assert status == "input_mismatch", f"expected input_mismatch, got {status}: {detail}"
+        assert "旧的搜索词" in backend.text, f"old word should still be there: {backend.text!r}"
+    finally:
+        runner.close()
+
+    # 4. 无响应 → 限次重试后停止
+    backend = FakeSearchBoxBackend(text="旧的搜索词")
+    runner = make_runner(backend)
+    try:
+        frame = make_frame(runner)
+        calls = {"n": 0}
+
+        async def probe(_frame):
+            calls["n"] += 1
+            raise RuntimeError("reader timeout")
+
+        status, detail = await runner.perform_search(
+            frame=frame,
+            goal=goal,
+            query="伤感华语歌单",
+            probe=probe,
+            capture_next=lambda: next_frame(frame),
+            window_ok=lambda: True,
+        )
+        assert status == "no_response", f"expected no_response, got {status}: {detail}"
+        assert calls["n"] == SEARCH_PROBE_ATTEMPTS, f"retries must be bounded, got {calls['n']}"
+        assert runner.executed_actions == [], "no answer means no keys"
+    finally:
+        runner.close()
+
+    # 5. 窗口失焦 → 0 按键
+    backend = FakeSearchBoxBackend(text="旧的搜索词")
+    runner = make_runner(backend)
+    try:
+        frame = make_frame(runner)
+
+        async def probe(_frame):
+            return SearchBoxProbe(answered=True, found=True, focus=FOCUS_FOCUSED, content=backend.text)
+
+        status, detail = await runner.perform_search(
+            frame=frame,
+            goal=goal,
+            query="伤感华语歌单",
+            probe=probe,
+            capture_next=lambda: next_frame(frame),
+            window_ok=lambda: False,
+        )
+        assert status == "window_changed", f"expected window_changed, got {status}: {detail}"
+        assert runner.executed_actions == [], "a lost window means no keys"
+    finally:
+        runner.close()
+
+    # 6. 没有搜索框 → 0 按键
+    backend = FakeSearchBoxBackend(text="旧的搜索词")
+    runner = make_runner(backend)
+    try:
+        frame = make_frame(runner)
+
+        async def probe(_frame):
+            return SearchBoxProbe(answered=True, found=False, focus=FOCUS_UNKNOWN, content="")
+
+        status, detail = await runner.perform_search(
+            frame=frame,
+            goal=goal,
+            query="伤感华语歌单",
+            probe=probe,
+            capture_next=lambda: next_frame(frame),
+            window_ok=lambda: True,
+        )
+        assert status == "search_box_missing", f"expected search_box_missing, got {status}: {detail}"
+        assert runner.executed_actions == [], "no search box means no keys"
+    finally:
+        runner.close()
+
+    # 7. 付费/登录弹窗 → 0 按键
+    backend = FakeSearchBoxBackend(text="旧的搜索词")
+    runner = make_runner(backend)
+    try:
+        frame = make_frame(runner)
+
+        async def probe(_frame):
+            return SearchBoxProbe(answered=True, found=True, focus=FOCUS_FOCUSED, content=backend.text, warning="vip_paywall")
+
+        status, detail = await runner.perform_search(
+            frame=frame,
+            goal=goal,
+            query="伤感华语歌单",
+            probe=probe,
+            capture_next=lambda: next_frame(frame),
+            window_ok=lambda: True,
+        )
+        assert status == "blocked_paywall", f"expected blocked_paywall, got {status}: {detail}"
+        assert runner.executed_actions == [], "a paywall means no keys"
+    finally:
+        runner.close()
+
+    # 8. 视觉读取搜索框状态（假视觉模型，0 网络）
+    runner = WindowIsolatedMusicRunner(live=False)
+    try:
+        frame = make_frame(runner)
+        state = await probe_search_box_with_model(
+            FakeVisionProvider('{"found":true,"focus":"focused","content":"旧的搜索词","warning":"none"}'),
+            frame,
+            "QQ 音乐",
+        )
+        assert state.answered and state.found and state.focus == FOCUS_FOCUSED, f"unexpected state {state}"
+        assert state.content == "旧的搜索词", f"unexpected content {state.content!r}"
+
+        state = await probe_search_box_with_model(FakeVisionProvider("这里没有 JSON"), frame, "QQ 音乐")
+        assert not state.answered, "an unparsable answer is no answer"
+
+        state = await probe_search_box_with_model(FakeVisionProvider(error=True), frame, "QQ 音乐")
+        assert not state.answered, "a failing reader is no answer"
+
+        state = await probe_search_box_with_model(
+            FakeVisionProvider('{"found":true,"focus":"maybe","content":""}'),
+            frame,
+            "QQ 音乐",
+        )
+        assert state.focus == FOCUS_UNKNOWN, f"an unreadable focus is unknown, got {state.focus}"
+    finally:
+        runner.close()
+
+    print("search-flow self-test ok", flush=True)
 
 
 async def run_self_test() -> None:
@@ -514,6 +908,7 @@ async def run_self_test() -> None:
         st, _ = await runner.validate_and_execute_step({"action": "click", "x_norm": 300, "y_norm": 300, "target_label": "播放"}, frame, goal)
         assert st == "stopped"
         assert not runner.tasks.on_disk, "TaskStore must stay in memory"
+        await run_search_flow_self_test()
         print("music-agent self-test ok", flush=True)
     finally:
         runner.close()
@@ -585,6 +980,18 @@ async def run_live_session(args: argparse.Namespace) -> None:
             return
         emit({"event": "ready"})
 
+        def capture_window_frame() -> tuple[Frame, tuple[int, int, int, int]] | None:
+            captured = isolator.capture_window_only()
+            if captured is None:
+                return None
+            win_img, rect = captured
+            left, top, width, height = rect
+            return runner.build_frame(annotate_window_grid(win_img), left, top, width, height), rect
+
+        async def capture_next_frame() -> Frame | None:
+            captured = capture_window_frame()
+            return None if captured is None else captured[0]
+
         max_turns = max(2, min(12, int(args.max_turns)))
         goal = f"在 {args.app} 搜索并播放「{args.query}」"
         history_lines: list[str] = []
@@ -597,13 +1004,11 @@ async def run_live_session(args: argparse.Namespace) -> None:
                 emit({"event": "result", "status": "cancelled", "message": "已停止本次音乐搜播。"})
                 return
 
-            captured = isolator.capture_window_only()
+            captured = capture_window_frame()
             if captured is None:
                 emit({"event": "result", "status": "window_lost", "message": f"{args.app} 窗口已失焦、最小化或关闭，已停止操作。"})
                 return
-            win_img, (left, top, width, height) = captured
-            annotated = annotate_window_grid(win_img)
-            frame = runner.build_frame(annotated, left, top, width, height)
+            frame, (left, top, width, height) = captured
 
             if args.dry_run:
                 emit({"event": "result", "status": "dry_run_ok", "message": f"已完成 {args.app} 窗口隔离采集演练（{width}x{height}），未发送任何输入。"})
@@ -633,12 +1038,33 @@ async def run_live_session(args: argparse.Namespace) -> None:
                 emit({"event": "result", "status": "window_changed", "message": f"{args.app} 窗口位置或前台状态已变化，已废弃旧帧并停止。"})
                 return
 
-            status, detail = await runner.validate_and_execute_step(action_obj, frame, goal)
+            action_name = str(action_obj.get("action") or "").strip().lower()
+            if action_name in ("search", "type"):
+                # 搜索词必须先清空旧内容再输入：核验窗口/搜索框/焦点后才发按键，下一帧核对内容。
+                status, detail = await runner.perform_search(
+                    frame=frame,
+                    goal=goal,
+                    query=str(action_obj.get("text") or ""),
+                    probe=lambda f: probe_search_box_with_model(provider, f, args.app),
+                    capture_next=capture_next_frame,
+                    window_ok=lambda: isolator.get_verified_rect() == (left, top, width, height),
+                )
+            else:
+                status, detail = await runner.validate_and_execute_step(action_obj, frame, goal)
             emit({"event": "step", "turn": turn, "status": status, "detail": detail})
             if status == "done":
                 emit({"event": "result", "status": "done", "track_hint": last_track_hint, "message": detail})
                 return
-            if status in ("blocked_paywall", "blocked_login", "outside", "occluded", "gate_blocked", "stopped", "exec_error", "invalid"):
+            if status == "search_verified":
+                history_lines.append(f"第{turn}步: 搜索框已清空并输入 {action_obj.get('text')}，下一帧核对一致，下一步回车搜索")
+                await asyncio.sleep(0.4)
+                continue
+            if status == "focus_unclear":
+                history_lines.append(f"第{turn}步: 搜索框焦点不明确，未发送任何按键，请先点击搜索框再提交 search")
+                await asyncio.sleep(0.3)
+                continue
+            if status in ("blocked_paywall", "blocked_login", "outside", "occluded", "gate_blocked", "stopped", "exec_error", "invalid",
+                          "input_mismatch", "no_response", "search_box_missing", "window_changed", "window_lost"):
                 emit({"event": "result", "status": status, "message": detail})
                 return
 
